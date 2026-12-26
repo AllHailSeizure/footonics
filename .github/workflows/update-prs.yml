@@ -1,0 +1,21 @@
+name: Update PRs
+
+on:
+  push:
+    branches: [master]
+  workflow_run:
+    workflows: [Automerge]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-prs
+  cancel-in-progress: false
+
+jobs:
+  update-prs:
+    uses: AllHailSeizure/.github/.github/workflows/update-prs.yml@master

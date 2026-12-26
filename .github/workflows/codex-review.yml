@@ -1,0 +1,21 @@
+# Optional label shortcut; the required workflow is a direct @codex review comment.
+name: Codex review
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  codex-review:
+    if: >-
+      github.event.label.name == 'review' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: AllHailSeizure/.github/.github/workflows/codex-review.yml@master
+    with:
+      pull_number: ${{ github.event.pull_request.number }}
+    secrets:
+      token: ${{ secrets.CODEX_REVIEW_TOKEN }}
