@@ -251,7 +251,7 @@ def _run(case, layout, *, homogeneous):
             state = advance(previous)
             for monitor in monitors.values():
                 monitor.record(previous, state)
-        windows.append(_extract(monitors, case, grid))
+        windows.append(_extract(monitors, case, layout.grid))
     return windows
 
 
@@ -261,24 +261,51 @@ def _encode_observations(observations):
             for name, obs in observations.items()}
 
 
+def _collocated_power_factor(grid, frequency_hz, kx):
+    """Convert peak traveling-mode power to the signed collocated estimator.
+
+    A half-cell H spatial average multiplies a propagating harmonic by
+    cos(kx dx/2); averaging the preceding/following half-time H samples
+    multiplies by cos(omega dt/2). E is already at the sample point.
+    Hence 1/2 Re(E H*) has this product, with no square or fitted scale.
+    Apply to each homogeneous medium separately. It differs at a
+    dielectric interface; using uncollocated modal power to normalize
+    a collocated power (especially evanescent TIR) is inconsistent.
+    """
+    if kx.imag != 0 or kx.real <= 0:
+        raise ValueError("collocated traveling-mode power requires a real positive kx")
+    return math.cos(kx.real*grid.dx/2)*math.cos(math.pi*frequency_hz*grid.dt)
+
+
 def _evaluate(case, layout, reference, device):
     ref, left, near, far = reference["left"], device["left"], device["near"], device["far"]
     incident = ref["forward_e"]
     reflected = left["backward_e"]-ref["backward_e"]
-    p_inc = ref["forward_power"]
-    if abs(incident) == 0 or p_inc <= 0:
+    modal_inc = ref["forward_power"]
+    if abs(incident) == 0 or modal_inc <= 0:
         raise ValueError("homogeneous incident calibration is unusable")
     # Same incident and reflected modal admittance. Subtract *phasors*,
     # then square, rather than subtracting reflected powers incoherently.
-    p_reflected = -p_inc*abs(reflected/incident)**2
+    modal_reflected = -modal_inc*abs(reflected/incident)**2
     kx_in = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_incident)
     kx_out = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_exit)
     evanescent = kx_out.imag > 0
+    factor_in = _collocated_power_factor(layout.grid, case.frequency_hz, kx_in)
+    factor_out = (None if evanescent else
+                  _collocated_power_factor(layout.grid, case.frequency_hz, kx_out))
+    # Uniform signed collocated estimator (same time and space averaging)
+    # for every power in the acceptance ratios. For an evanescent exit
+    # use its measured raw collocated normal flux, not modal admittance.
+    p_inc = modal_inc*factor_in
+    p_reflected = modal_reflected*factor_in
+    modal_transmitted = None if evanescent else far["net_power"]
+    p_transmitted = (far["raw_power"] if evanescent
+                     else modal_transmitted*factor_out)
     measurement = PlaneMeasurement(
         incident_e=incident, reflected_e=reflected,
         transmitted_e=near["raw_e"] if evanescent else near["forward_e"],
         incident_power_w_m=p_inc, reflected_power_w_m=p_reflected,
-        transmitted_power_w_m=far["raw_power"] if evanescent else far["net_power"],
+        transmitted_power_w_m=p_transmitted,
         left_plane_m=layout.left_index*layout.grid.dx,
         transmitted_e_plane_m=layout.near_index*layout.grid.dx,
         transmitted_power_plane_m=layout.far_index*layout.grid.dx,
@@ -289,9 +316,22 @@ def _evaluate(case, layout, reference, device):
     )
     diagnostics = compare_reference(measured, case.analytic_reference(), brewster=case.brewster)
     consistency = abs(left["forward_e"]/incident-1)
-    noise = ref["backward_power"]/p_inc
+    noise = ref["backward_power"]/modal_inc
     return measured, {
         "coefficients": _coefficient_dict(measured), "reference_errors": diagnostics,
+        "power_estimator": "signed collocated power with coherent reflected subtraction",
+        "collocation_power_factors": {"incident": factor_in, "exit": factor_out},
+        "modal_power_diagnostic": {
+            "incident_w_m": modal_inc, "reflected_w_m": modal_reflected,
+            "transmitted_w_m": modal_transmitted,
+            "reflectance": -modal_reflected/modal_inc,
+            "transmittance": (None if evanescent else modal_transmitted/modal_inc),
+            "energy_balance_abs_error": (None if evanescent else
+                abs((modal_transmitted-modal_reflected)/modal_inc-1)),
+        },
+        "raw_far_over_raw_reference_net": (
+            far["raw_power"]/ref["raw_power"] if ref["raw_power"] != 0 else None
+        ),
         "incident_relative_discrepancy": consistency,
         "baseline_reflected_power_fraction": noise,
         "evanescent_exit": evanescent,

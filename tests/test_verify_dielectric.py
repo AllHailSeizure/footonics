@@ -3,11 +3,15 @@
 import cmath
 import json
 import math
+from types import SimpleNamespace
+
+import numpy as np
 
 import pytest
 
+from footonics.fdtd import C0, EPSILON0, MU0, Grid2D, Yee2D, YeeState
 from footonics.fdtd.scattering import discrete_kx
-from footonics.fdtd.verify_dielectric import CASES, _evaluate, main, prepare
+from footonics.fdtd.verify_dielectric import CASES, _collocated_power_factor, _evaluate, main, prepare
 
 
 @pytest.mark.parametrize("case", tuple(CASES.values()), ids=lambda c:c.name)
@@ -54,15 +58,23 @@ def test_synthetic_calibrated_phasors_round_trip(name):
     refl = reference.reflection*cmath.exp(1j*kx_in*distance_in)
     trans = reference.transmission*cmath.exp(1j*kx_out*distance_out)
     baseline = .002j
+    # Construct raw and modal powers separately from the independent
+    # staggered averaging cosine factors, retaining the same physics.
+    temporal = math.cos(math.pi*case.frequency_hz*layout.grid.dt)
+    cin = math.cos(kx_in.real*layout.grid.dx/2)*temporal
+    cout = (None if kx_out.imag else
+            math.cos(kx_out.real*layout.grid.dx/2)*temporal)
+    p_raw = 2*cin*reference.transmittance
     reference_windows = {
         "left": {"forward_e": inc, "backward_e": baseline,
-                 "forward_power": 2.0, "backward_power": 2.0*abs(baseline)**2},
+                 "forward_power": 2.0, "backward_power": 2.0*abs(baseline)**2,
+                 "raw_power": 2*cin*(1-abs(baseline)**2)},
     }
     device_windows = {
         "left": {"forward_e": inc, "backward_e": refl+baseline},
         "near": {"forward_e": trans, "raw_e": trans},
-        "far": {"raw_power": 2*reference.transmittance,
-                "net_power": 2*reference.transmittance},
+        "far": {"raw_power": p_raw,
+                "net_power": (None if cout is None else p_raw/cout)},
     }
     measured, diagnostics = _evaluate(case, layout, reference_windows, device_windows)
     assert measured.reflection == pytest.approx(reference.reflection)
@@ -72,6 +84,12 @@ def test_synthetic_calibrated_phasors_round_trip(name):
     assert diagnostics["calibration_passed"]
     assert diagnostics["reference_errors"]["passes_single_grid"]
     assert diagnostics["evanescent_exit"] == name.startswith("tir")
+    assert diagnostics["collocation_power_factors"]["incident"] == pytest.approx(cin)
+    if cout is None:
+        assert diagnostics["modal_power_diagnostic"]["transmittance"] is None
+    else:
+        assert diagnostics["modal_power_diagnostic"]["transmittance"] == pytest.approx(
+            reference.transmittance*cin/cout)
 
 
 def test_prepare_cli_writes_no_results(capsys):
@@ -105,3 +123,84 @@ def test_source_pml_monitor_adapter_two_steps(name):
     assert raw.tangential_e_v_m[0] == 0
     assert raw.collocated_power_w_m[0] == 0
     assert state.step_index == 2
+
+
+@pytest.mark.parametrize("mode,n,ky_mode", [
+    ("TM_z",1.0,0),("TM_z",1.5,1),("TE_z",1.0,1),("TE_z",1.5,0),
+])
+def test_independent_staggered_power_factor(mode,n,ky_mode):
+    """Directly sample analytic two-way harmonics on staggered E/H positions."""
+    from footonics.measurements import PlaneMonitor
+    dx=dy=1e-7
+    dt=.5*dx/C0
+    g=Grid2D(8,6,dx,dy,dt)
+    f=1/(12*dt)
+    omega=2*math.pi*f
+    ky=2*math.pi*ky_mode/(g.ny*dy)
+    # Independent rectangular-grid Yee dispersion for dx=dy, S=.5.
+    sin_half_x=math.sqrt((2*n*math.sin(math.pi/12))**2-math.sin(ky*dy/2)**2)
+    kx=2*math.asin(sin_half_x)/dx
+    omega_eff=2*math.sin(math.pi/12)/dt
+    kx_eff=2*sin_half_x/dx
+    Y=(kx_eff/(MU0*omega_eff) if mode=="TM_z" else
+       EPSILON0*n*n*omega_eff/kx_eff)
+    A,B=1+.3j,.2-.1j
+    solver=Yee2D(g,mode,n*n)
+    monitor=PlaneMonitor(solver,3,epsilon_r=n*n)
+    x=np.arange(g.nx)[:,None]*dx
+    y=(np.arange(g.ny)[None,:]+(.5 if mode=="TE_z" else 0))*dy
+    E=A*np.exp(1j*kx*x)+B*np.exp(-1j*kx*x)
+    H=Y*(A*np.exp(1j*kx*(x+dx/2))-B*np.exp(-1j*kx*(x+dx/2)))
+    def state(step):
+        e=np.real(E*np.exp(1j*ky*y-1j*omega*step*dt))
+        h=np.real(H*np.exp(1j*ky*y-1j*omega*(step-.5)*dt))
+        if mode=="TM_z":
+            fields={"Ez":e,"Hy":-h,"Hx":np.zeros_like(e)}
+        else:
+            fields={"Ey":e,"Hz":h,"Ex":np.zeros_like(e)}
+        return YeeState(fields,step)
+    for step in range(12):
+        monitor.record(state(step),state(step+1))
+    data=monitor.spectrum([f],transverse_k=ky)
+    # Raw discrete collocated flux from the four separately sampled H values:
+    # averaging x neighbors yields sqrt(1-sin^2(kx*dx/2)); averaging times
+    # gives cos(pi/12). The E/H cross interference terms are imaginary.
+    factor=math.sqrt(1-sin_half_x**2)*math.cos(math.pi/12)
+    modal=.5*g.ny*dy*Y*(abs(A)**2-abs(B)**2)
+    assert _collocated_power_factor(g,f,complex(kx)) == pytest.approx(factor)
+    assert data.net_power_w_m[0] == pytest.approx(modal,rel=1e-12)
+    assert data.collocated_power_w_m[0] == pytest.approx(factor*modal,rel=1e-12)
+
+
+def test_run_lifecycle_uses_resolved_grid_and_two_contiguous_windows(monkeypatch):
+    """Regression for a runner-only NameError found by the cloud pilot."""
+    from footonics.fdtd import verify_dielectric as runner
+    from footonics import measurements
+    case=CASES["normal-s"]
+    layout=prepare(case,16,1,1)
+    class FakePML:
+        def initial_state(self):
+            return SimpleNamespace(step_index=0)
+        def step(self,state,**kwargs):
+            return SimpleNamespace(step_index=state.step_index+1)
+    source=SimpleNamespace(corrections=lambda state: ({},{}))
+    solver=object()
+    monkeypatch.setattr(runner,"_build_run",lambda *args,**kwargs: (solver,FakePML(),source))
+    class FakeMonitor:
+        def __init__(self,*args,**kwargs):
+            self.steps=[]
+        def record(self,before,after):
+            assert after.step_index==before.step_index+1
+            self.steps.append(before.step_index)
+    monkeypatch.setattr(measurements,"PlaneMonitor",FakeMonitor)
+    def extract(monitors,received_case,grid):
+        assert grid is layout.grid
+        assert received_case is case
+        assert set(monitors)=={"left","near","far"}
+        return monitors["left"].steps
+    monkeypatch.setattr(runner,"_extract",extract)
+    windows=runner._run(case,layout,homogeneous=False)
+    assert windows[0]==list(range(layout.settle_steps,
+                                  layout.settle_steps+layout.window_steps))
+    assert windows[1]==list(range(layout.settle_steps+layout.window_steps,
+                                  layout.settle_steps+2*layout.window_steps))
