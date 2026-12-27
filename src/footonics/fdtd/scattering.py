@@ -28,6 +28,8 @@ BREWSTER_ABS_TOL = 0.001
 ENERGY_BALANCE_ABS_TOL = 0.02
 PHASE_TOL_RAD = math.radians(3.0)
 PHASE_AMPLITUDE_FLOOR = 1.0e-6
+FIELD_MAGNITUDE_ABS_TOL = 0.01
+EVANESCENT_MAGNITUDE_REL_TOL = 0.01
 
 
 def discrete_kx(grid: Grid2D, frequency_hz: float, ky_rad_per_m: float,
@@ -142,7 +144,7 @@ def reference_planes(measurement: PlaneMeasurement, *, entrance_m: float,
 
 
 def compare_reference(measured: ScatteringMeasurement, expected, *,
-                      brewster: bool = False) -> dict:
+                      brewster: bool = False, evanescent_exit: bool = False) -> dict:
     """Descriptive coefficient errors and separately declared acceptance gates.
 
     Expected is an independent PlanarCoefficients object from the
@@ -151,6 +153,11 @@ def compare_reference(measured: ScatteringMeasurement, expected, *,
     is nonzero but the numerical phase is undefined, the phase gate fails.
     Three-degree phase tolerance is fixed before production runs and is
     not widened by any measured phase drift or reference-plane uncertainty.
+    Magnitude gates are separate: absolute normalized tangential-field
+    magnitude errors <= 0.01 for propagating coefficients and reflection,
+    relative magnitude error <= 1% for nonzero evanescent transmission.
+    Zero transmitted normal power cannot substitute for the evanescent
+    field amplitude.
     """
     def phase_error(actual, reference):
         if abs(reference) < PHASE_AMPLITUDE_FLOOR:
@@ -165,7 +172,21 @@ def compare_reference(measured: ScatteringMeasurement, expected, *,
     r_tol = BREWSTER_ABS_TOL if brewster else POWER_ABS_TOL
     reflection_phase = phase_error(measured.reflection, expected.reflection)
     transmission_phase = phase_error(measured.transmission, expected.transmission)
+    r_magnitude_error = abs(abs(measured.reflection)-abs(expected.reflection))
+    t_magnitude_error = abs(abs(measured.transmission)-abs(expected.transmission))
+    if evanescent_exit:
+        if abs(expected.transmission) < PHASE_AMPLITUDE_FLOOR:
+            raise ValueError("evanescent transmission reference magnitude must be nonzero")
+        t_magnitude_error /= abs(expected.transmission)
+    t_magnitude_tol = (EVANESCENT_MAGNITUDE_REL_TOL if evanescent_exit
+                       else FIELD_MAGNITUDE_ABS_TOL)
+    magnitude_passed = (r_magnitude_error <= FIELD_MAGNITUDE_ABS_TOL
+                        and t_magnitude_error <= t_magnitude_tol)
     return {
+        "reflection_magnitude_abs_error": r_magnitude_error,
+        "transmission_magnitude_error": t_magnitude_error,
+        "transmission_magnitude_error_kind": "relative" if evanescent_exit else "absolute",
+        "magnitude_passed": magnitude_passed,
         "reflectance_abs_error": r_error,
         "transmittance_abs_error": t_error,
         "reflection_complex_abs_error": abs(measured.reflection-expected.reflection),
@@ -174,9 +195,11 @@ def compare_reference(measured: ScatteringMeasurement, expected, *,
         "reflection_phase": reflection_phase, "transmission_phase": transmission_phase,
         "tolerances": {"reflectance_abs": r_tol, "transmittance_abs": POWER_ABS_TOL,
                        "energy_balance_abs": ENERGY_BALANCE_ABS_TOL,
-                       "phase_rad": PHASE_TOL_RAD, "phase_amplitude_floor": PHASE_AMPLITUDE_FLOOR},
+                       "phase_rad": PHASE_TOL_RAD, "phase_amplitude_floor": PHASE_AMPLITUDE_FLOOR,
+                       "reflection_magnitude_abs": FIELD_MAGNITUDE_ABS_TOL,
+                       "transmission_magnitude": t_magnitude_tol},
         "passes_single_grid": (
-            r_error <= r_tol and t_error <= POWER_ABS_TOL
+            r_error <= r_tol and t_error <= POWER_ABS_TOL and magnitude_passed
             and measured.energy_balance_error <= ENERGY_BALANCE_ABS_TOL
             and reflection_phase["passed"] is not False
             and transmission_phase["passed"] is not False
