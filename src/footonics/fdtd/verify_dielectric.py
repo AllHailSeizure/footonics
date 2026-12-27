@@ -290,6 +290,9 @@ def _evaluate(case, layout, reference, device):
     kx_in = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_incident)
     kx_out = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_exit)
     evanescent = kx_out.imag > 0
+    continuum_evanescent = case.n_incident*math.sin(case.theta_rad) > case.n_exit
+    if evanescent != continuum_evanescent:
+        raise ValueError("discrete grid does not resolve continuum outgoing branch")
     factor_in = _collocated_power_factor(layout.grid, case.frequency_hz, kx_in)
     factor_out = (None if evanescent else
                   _collocated_power_factor(layout.grid, case.frequency_hz, kx_out))
@@ -314,7 +317,8 @@ def _evaluate(case, layout, reference, device):
         measurement, entrance_m=case.entrance_m, exit_m=case.exit_m,
         kx_incident=kx_in, kx_exit=kx_out,
     )
-    diagnostics = compare_reference(measured, case.analytic_reference(), brewster=case.brewster)
+    diagnostics = compare_reference(measured, case.analytic_reference(), brewster=case.brewster,
+                                    evanescent_exit=evanescent)
     consistency = abs(left["forward_e"]/incident-1)
     noise = ref["backward_power"]/modal_inc
     return measured, {

@@ -127,3 +127,31 @@ def test_phase_and_power_gates_are_independent():
     assert not result["reflection_phase"]["applicable"]
     actual = ScatteringMeasurement(.01, 1, .0011, .9989)
     assert not compare_reference(actual, expected, brewster=True)["passes_single_grid"]
+
+
+def test_evanescent_transmission_magnitude_is_not_a_zero_power_proxy():
+    from footonics.reference.planar import fresnel
+    exact = fresnel(1.5, 1.0, math.pi/4, "s")
+    correct = ScatteringMeasurement(exact.reflection, exact.transmission, 1, 0)
+    result = compare_reference(correct, exact, evanescent_exit=True)
+    assert result["passes_single_grid"]
+    # Power and phase are exact but the evanescent E magnitude is 99% wrong.
+    tiny = ScatteringMeasurement(exact.reflection, .01*exact.transmission, 1, 0)
+    result = compare_reference(tiny, exact, evanescent_exit=True)
+    assert result["reflectance_abs_error"] == 0
+    assert result["transmittance_abs_error"] == 0
+    assert result["transmission_phase"]["passed"]
+    assert result["transmission_magnitude_error"] == pytest.approx(.99)
+    assert not result["passes_single_grid"]
+
+
+def test_propagating_tangential_field_magnitude_is_independent_gate():
+    from footonics.reference.planar import fresnel
+    exact=fresnel(1, 1.5, 0, "s")
+    wrong=ScatteringMeasurement(exact.reflection,.5*exact.transmission,
+                                exact.reflectance,exact.transmittance)
+    result=compare_reference(wrong,exact)
+    assert result["reflection_phase"]["passed"]
+    assert result["transmission_phase"]["passed"]
+    assert not result["magnitude_passed"]
+    assert not result["passes_single_grid"]
