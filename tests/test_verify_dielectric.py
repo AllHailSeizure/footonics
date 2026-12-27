@@ -204,3 +204,27 @@ def test_run_lifecycle_uses_resolved_grid_and_two_contiguous_windows(monkeypatch
                                   layout.settle_steps+layout.window_steps))
     assert windows[1]==list(range(layout.settle_steps+layout.window_steps,
                                   layout.settle_steps+2*layout.window_steps))
+
+
+def test_wider_pml_reproduces_peak_preserved_control_geometry():
+    from dataclasses import replace
+    case=CASES["brewster-p"]
+    wide=replace(case,pml_wavelengths=4)
+    assert wide.pml_target == pytest.approx(1e-20,rel=1e-14,abs=0)
+    assert case.pml_target == pytest.approx(1e-10,rel=1e-14,abs=0)
+    for cpw in (16,32,64):
+        a=prepare(case,cpw,240,40)
+        b=prepare(wide,cpw,240,40)
+        assert b.grid.dx==a.grid.dx and b.grid.dy==a.grid.dy and b.grid.dt==a.grid.dt
+        assert b.grid.nx==a.grid.nx+4*cpw
+        assert b.grid.ny==a.grid.ny
+        assert b.pml_cells==2*a.pml_cells
+        for name in ("source_index","left_index","near_index","far_index"):
+            assert getattr(b,name)==getattr(a,name)+2*cpw
+        assert b.settle_steps==a.settle_steps and b.window_steps==a.window_steps
+        assert wide.entrance_m-case.entrance_m==pytest.approx(a.pml_cells*a.grid.dx)
+        assert wide.exit_m-case.exit_m==pytest.approx(wide.entrance_m-case.entrance_m)
+        assert wide.analytic_reference()==case.analytic_reference()
+        # Nominal peak damping proportional to -ln(target)/physical L.
+        assert -math.log(wide.pml_target)/(b.pml_cells*b.grid.dx)==pytest.approx(
+            -math.log(case.pml_target)/(a.pml_cells*a.grid.dx))

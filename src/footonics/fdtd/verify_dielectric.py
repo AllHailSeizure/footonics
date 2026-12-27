@@ -10,7 +10,7 @@ convergence verification; compare all three fixed-geometry resolutions.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -43,6 +43,7 @@ class Case:
     frequency_factor: float = 1.0
     n_layer: float | None = None
     brewster: bool = False
+    pml_wavelengths: int = 2
 
     @property
     def frequency_hz(self):
@@ -59,7 +60,13 @@ class Case:
 
     @property
     def entrance_m(self):
-        return 6*LAMBDA0_M
+        return (4+self.pml_wavelengths)*LAMBDA0_M
+
+    @property
+    def pml_target(self):
+        # Hold peak damping when strip thickness changes. The
+        # continuum normal round-trip target is squared for 2 -> 4 lambda0.
+        return PML_POWER_TARGET**(self.pml_wavelengths/2)
 
     @property
     def exit_m(self):
@@ -126,6 +133,8 @@ def prepare(case: Case, cells_per_lambda0: int, settle_cycles: int,
             measure_cycles: int) -> Layout:
     """Same physical domain and geometry, exactly halved dx and dy."""
     cpw = cells_per_lambda0
+    if case.pml_wavelengths not in (2, 4):
+        raise ValueError("PML thickness must be 2 or 4 reference wavelengths")
     if cpw not in (16, 32, 64):
         raise ValueError("choose 16, 32 or 64 cells per reference wavelength")
     if any(isinstance(c, bool) or not isinstance(c, Integral) or c <= 0
@@ -145,12 +154,14 @@ def prepare(case: Case, cells_per_lambda0: int, settle_cycles: int,
     dt_upper_base = COURANT_FACTOR/(C0*math.hypot(16/LAMBDA0_M, base_ny/ly))
     steps_per_period = math.ceil(1/(case.frequency_hz*dt_upper_base))*refinement
     dt = 1/(case.frequency_hz*steps_per_period)
-    grid = Grid2D(13*cpw, ny, dx, dy, dt)
+    grid = Grid2D((9+2*case.pml_wavelengths)*cpw, ny, dx, dy, dt)
     near = round((case.exit_m/LAMBDA0_M+.25)*cpw)
     far = round((case.exit_m/LAMBDA0_M+2)*cpw)
     return Layout(
-        grid=grid, pml_cells=2*cpw, source_index=3*cpw,
-        left_index=9*cpw//2, near_index=near, far_index=far,
+        grid=grid, pml_cells=case.pml_wavelengths*cpw,
+        source_index=(1+case.pml_wavelengths)*cpw,
+        left_index=(5+2*case.pml_wavelengths)*cpw//2,
+        near_index=near, far_index=far,
         settle_steps=int(settle_cycles)*steps_per_period,
         window_steps=int(measure_cycles)*steps_per_period,
         cells_per_lambda0=cpw,
@@ -215,7 +226,7 @@ def _build_run(case, layout, *, homogeneous):
         grid, case.mode, edge_sampling="pml",
     ))
     pml = PML2D(solver, thickness_x=layout.pml_cells, thickness_y=0,
-                target_reflection_power=PML_POWER_TARGET,
+                target_reflection_power=case.pml_target,
                 grading_order=PML_GRADING_ORDER)
     source = DirectionalSource.harmonic(
         solver, frequency_hz=case.frequency_hz, start=layout.source_index,
@@ -358,12 +369,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=tuple(CASES), required=True)
     parser.add_argument("--cells-per-lambda0", type=int, choices=(16,32,64), required=True)
+    parser.add_argument("--pml-wavelengths", type=int, choices=(2,4), default=2,
+                        help="strip thickness in lambda0; 4 preserves peak damping")
     parser.add_argument("--settle-cycles", type=int, required=True)
     parser.add_argument("--measure-cycles", type=int, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
-    case = CASES[args.case]
+    case = replace(CASES[args.case], pml_wavelengths=args.pml_wavelengths)
     layout = prepare(case, args.cells_per_lambda0, args.settle_cycles, args.measure_cycles)
     kx_in = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_incident)
     kx_out = discrete_kx(layout.grid, case.frequency_hz, case.ky, case.n_exit)
@@ -374,7 +387,9 @@ def main(argv=None):
         "layout": layout.metadata(), "expected": _coefficient_dict(case.analytic_reference()),
         "kx_incident_rad_per_m": _complex_pair(kx_in),
         "kx_exit_rad_per_m": _complex_pair(kx_out),
-        "pml": {"target_reflection_power": PML_POWER_TARGET, "order": PML_GRADING_ORDER},
+        "pml": {"target_reflection_power": case.pml_target,
+                "order": PML_GRADING_ORDER,
+                "peak_damping_preserved_relative_to_2lambda0": True},
         "thresholds": {"steady_window_abs": STEADY_ABS_TOL,
                        "incident_relative": INCIDENT_REL_TOL,
                        "baseline_reflected_power": BASELINE_REFLECTED_POWER_TOL},
