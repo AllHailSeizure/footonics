@@ -34,6 +34,7 @@ LIMITS = {
     "pulse_phase_rad": 1e-3,
     "pulse_reflected_fraction": 1e-8,
     "pulse_discrete_delay_relative": 1e-3,
+    "pulse_discrete_centroid_relative": 1e-3,
     "pulse_continuum_delay_relative": 0.02,
     "pulse_relative_incident_floor": 1e-3,
     "pulse_absolute_incident_floor_w_m": 1e-15,
@@ -205,18 +206,40 @@ def pulse_calibration(polarization):
     continuum_phase_error[usable] = np.angle(
         np.exp(1j * (phase_shift - references[usable, 1] * distance)))
     flux_error = np.abs(b.incident_power_w_m[usable] / a.incident_power_w_m[usable] - 1)
-    # Group delay from the slope of unwrapped phase vs angular frequency.
-    # Align modulo 2pi to independent dispersion before fitting, no fit to
-    # the measured phase error itself; compare with the same independent
-    # dispersive phase slope over the reference-selected finite band.
-    aligned_phase = expected_phase + discrete_phase_error
+    # Group delay from measured phases alone. The usable bins are
+    # contiguous and the calibrated travel distance makes adjacent phase
+    # increments less than pi; independently unwrap without using the
+    # predicted phase to choose branches.
+    if np.any(np.diff(np.flatnonzero(usable)) != 1):
+        raise RuntimeError("pulse usable band is not contiguous for phase unwrapping")
+    if np.any(np.abs(np.diff(expected_phase[usable])) >= math.pi):
+        raise RuntimeError("frequency sampling is too coarse for an unambiguous delay")
+    unwrapped_phase = np.unwrap(phase_shift)
     omega = 2 * math.pi * frequencies[usable]
     weights = np.sqrt(a.incident_power_w_m[usable] / a.incident_power_w_m[usable].max())
     normalized_omega = omega / (2 * math.pi * frequency)
-    delay = np.polyfit(normalized_omega, aligned_phase[usable], 1, w=weights)[0] / (2 * math.pi * frequency)
+    delay = np.polyfit(normalized_omega, unwrapped_phase, 1, w=weights)[0] / (2 * math.pi * frequency)
     delay_discrete = np.polyfit(normalized_omega, expected_phase[usable], 1, w=weights)[0] / (2 * math.pi * frequency)
     delay_center = distance / independent_reference(grid, frequency, 0)[3]
     delay_continuum = distance / C0
+
+    # Independent time-domain pulse arrival measure: first moment of raw
+    # signed colocated power. Compare against the source-spectrum weighted
+    # discrete group delay (the collocation factors are real and positive).
+    centroids = []
+    for monitor in monitors:
+        power = monitor.instantaneous_power_w_m
+        if power.sum() <= 0:
+            raise RuntimeError("pulse plane did not receive positive integrated flux")
+        centroids.append(float(np.sum(monitor.times_s * power) / power.sum()))
+    centroid_delay = centroids[1] - centroids[0]
+    weights_squared = np.array([
+        tone["amplitude_real_v_m"]**2 + tone["amplitude_imag_v_m"]**2
+        for tone in source.resolved_config()["tones"]
+    ])
+    weights_squared *= (np.cos(references[:, 0] * grid.dx / 2)
+                        * np.cos(math.pi * frequencies * grid.dt))
+    centroid_reference = float(np.average(distance / references[:, 3], weights=weights_squared))
     # Use the reference usable bins, regardless of monitor B's own threshold.
     reflection = max(float(np.max(s.reflected_power_w_m[usable] / s.incident_power_w_m[usable]))
                      for s in spectra)
@@ -226,6 +249,7 @@ def pulse_calibration(polarization):
         "phase_continuum_rad_max": float(np.max(np.abs(continuum_phase_error[usable]))),
         "reflected_fraction_max": reflection,
         "delay_discrete_relative": _relative(delay, delay_discrete),
+        "centroid_discrete_relative": _relative(centroid_delay, centroid_reference),
         "delay_continuum_relative": _relative(delay, delay_continuum),
     }
     passed = bool(all((
@@ -234,6 +258,7 @@ def pulse_calibration(polarization):
         errors["phase_discrete_rad_max"] <= LIMITS["pulse_phase_rad"],
         errors["reflected_fraction_max"] <= LIMITS["pulse_reflected_fraction"],
         errors["delay_discrete_relative"] <= LIMITS["pulse_discrete_delay_relative"],
+        errors["centroid_discrete_relative"] <= LIMITS["pulse_discrete_centroid_relative"],
         errors["delay_continuum_relative"] <= LIMITS["pulse_continuum_delay_relative"],
     )))
     return {
@@ -244,6 +269,8 @@ def pulse_calibration(polarization):
                    "pulse_recurrence_s": 1 / (frequencies[1] - frequencies[0])},
         "delay_s": float(delay), "delay_discrete_band_s": float(delay_discrete),
         "delay_discrete_center_s": float(delay_center), "delay_continuum_s": float(delay_continuum),
+        "power_centroid_times_s": centroids, "power_centroid_delay_s": centroid_delay,
+        "power_centroid_discrete_reference_s": centroid_reference,
         "raw_spectrum": [
             {"frequency_hz": float(f), "usable": bool(usable[i]),
              "incident_w_m": [float(s.incident_power_w_m[i]) for s in spectra],
