@@ -25,14 +25,19 @@ class PlanarCoefficients:
 
 def _index(n: float) -> float:
     n = float(n)
-    if not math.isfinite(n) or n < 1:
-        raise ValueError("refractive index must be finite and at least one")
+    if not math.isfinite(n) or n < 1 or not math.isfinite(n * n):
+        raise ValueError("refractive index and its square must be finite, with index at least one")
     return n
 
 
-def _q(n: float, kt: float) -> complex:
-    # Forward propagating or decaying normal wave number divided by k0.
-    return cmath.sqrt(complex(n * n - kt * kt))
+def _q(n: float, n_incident: float, q_incident: float) -> complex:
+    # q² = n² − n_incident² + q_incident². Factor the index
+    # difference and retain cos(theta) explicitly: sin(theta) can round
+    # to 1 at valid near-grazing angles, losing the normal component.
+    if n == n_incident:
+        return complex(q_incident)
+    normal_squared = math.fsum(((n - n_incident) * (n + n_incident), q_incident * q_incident))
+    return cmath.sqrt(complex(normal_squared))
 
 
 def _admittance_ratio(n: float, q: complex, polarization: str) -> tuple[complex, complex]:
@@ -78,9 +83,9 @@ def fresnel(n_incident: float, n_transmitted: float, theta_rad: float,
     """Tangential E reflection/transmission amplitudes at one plane."""
     n1, n2 = _index(n_incident), _index(n_transmitted)
     theta = _angle(theta_rad)
-    kt = n1 * math.sin(theta)
-    a = _admittance_ratio(n1, complex(n1 * math.cos(theta)), polarization)
-    b = _admittance_ratio(n2, _q(n2, kt), polarization)
+    q1 = n1 * math.cos(theta)
+    a = _admittance_ratio(n1, complex(q1), polarization)
+    b = _admittance_ratio(n2, _q(n2, n1, q1), polarization)
     return _powers(*_interface(a, b), a, b)
 
 
@@ -99,13 +104,13 @@ def dielectric_slab(n_incident: float, n_layer: float, n_exit: float,
         raise ValueError("frequency_hz must be positive and finite")
     if not math.isfinite(thickness) or thickness <= 0:
         raise ValueError("thickness_m must be positive and finite")
-    kt = n1 * math.sin(theta)
-    q2 = _q(n2, kt)
+    q1 = n1 * math.cos(theta)
+    q2 = _q(n2, n1, q1)
     if q2 == 0:
         raise ValueError("slab at exact internal critical angle is not supported")
-    a = _admittance_ratio(n1, complex(n1 * math.cos(theta)), polarization)
+    a = _admittance_ratio(n1, complex(q1), polarization)
     b = _admittance_ratio(n2, q2, polarization)
-    c = _admittance_ratio(n3, _q(n3, kt), polarization)
+    c = _admittance_ratio(n3, _q(n3, n1, q1), polarization)
     r12, t12 = _interface(a, b)
     r23, t23 = _interface(b, c)
     phase = cmath.exp(1j * (2 * math.pi * frequency / C0) * q2 * thickness)
