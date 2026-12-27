@@ -16,7 +16,8 @@ A state at integer step n holds E(n*dt) and H((n-1/2)*dt). First update
 H using Faraday's law; then E using Ampere's law. All E are V/m, H are
 A/m; coordinates m, time s. Material epsilon_r is a scalar or explicit
 sample arrays on each E component's own grid (no implicit interface
-averaging). Permeability is mu0. No conductivity, dispersion or source.
+averaging). Permeability is mu0. No conductivity or dispersion. Optional field
+increments enable separately implemented sources.
 
 Discrete magnetic Gauss in TM is div(mu0*H) at cell centres, using
 forward differences. Electric Gauss in TE is div(eps0*eps_r*E) at
@@ -232,11 +233,33 @@ class Yee2D:
         dy = _forward(ex, 1, g.dy) if periodic else np.diff(ex, axis=1) / g.dy
         return {"Hz": fields["Hz"] + factor * (dy - dx)}
 
-    def step(self, state: YeeState) -> YeeState:
-        """Advance one full timestep (H first, then E); no source terms."""
+    def _corrections(self, corrections, names):
+        if corrections is None:
+            return {}
+        if not isinstance(corrections, Mapping) or set(corrections) - set(names):
+            raise ValueError(f"corrections must be a mapping with keys among {names}")
+        return {
+            name: _real_array(value, self.grid.shape(name), name)
+            for name, value in corrections.items()
+        }
+
+    def step(
+        self, state: YeeState, *, magnetic_correction=None, electric_correction=None,
+    ) -> YeeState:
+        """Advance H then E, with optional additive field increments.
+
+        Magnetic increments (A/m) apply before the electric curl update;
+        electric increments (V/m) apply after it. Omitting both is the
+        original source-free update. Driven fields need not conserve the
+        source-free energy or Gauss constraints.
+        """
         f = self._validated(state)
         g = self.grid
+        dh = self._corrections(magnetic_correction, _MAGNETIC[self.polarization])
+        de = self._corrections(electric_correction, _ELECTRIC[self.polarization])
         h = self._advance_h(f)
+        for name, increment in dh.items():
+            h[name] += increment
         periodic = g.boundary == "periodic"
         if self.polarization == "TM_z":
             hx, hy = h["Hx"], h["Hy"]
@@ -258,7 +281,10 @@ class Yee2D:
             else:
                 ex[:, 1:-1] += cx[:, 1:-1] * np.diff(hz, axis=1) / g.dy
                 ey[1:-1, :] -= cy[1:-1, :] * np.diff(hz, axis=0) / g.dx
+        for name, increment in de.items():
+            f[name] += increment
         f.update(h)
+        self._pec_check(f)
         if not all(np.all(np.isfinite(array)) for array in f.values()):
             raise FloatingPointError("nonfinite field after Yee update")
         return YeeState(f, int(state.step_index) + 1)
