@@ -71,3 +71,20 @@ def test_uniform_slab_retains_propagation_phase(pol):
 def test_invalid_interface(args):
     with pytest.raises(ValueError):
         fresnel(*args)
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
+def test_uniform_near_grazing_retains_incident_normal_component(pol):
+    angle = math.pi / 2 - 1e-9
+    assert math.sin(angle) == 1
+    interface = fresnel(1, 1, angle, pol)
+    assert interface.reflection == 0
+    assert interface.transmission == 1
+    assert interface.reflectance == 0
+    assert interface.transmittance == pytest.approx(1)
+    frequency, thickness = 5e14, 1e-3
+    slab = dielectric_slab(1, 1, 1, angle, pol, frequency, thickness)
+    phase = 2 * math.pi * frequency / C0 * math.cos(angle) * thickness
+    assert slab.reflection == 0
+    assert slab.transmission == pytest.approx(complex(math.cos(phase), math.sin(phase)), abs=1e-14)
+    assert slab.transmittance == pytest.approx(1)
