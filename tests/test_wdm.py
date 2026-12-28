@@ -56,6 +56,10 @@ def test_fixed_physical_geometry_and_independent_root():
     assert continuum_design(1.25 * F0)["drop_power_ideal"] < 0.03
     with pytest.raises(ValueError, match="multiple"):
         directional_geometry(24)
+    with pytest.raises(ValueError, match="frequency"):
+        continuum_design(0)
+    with pytest.raises(ValueError, match="quadrature"):
+        continuum_design(F0, samples=1)
 
 
 def test_qualified_port_localization_and_phase_reference():

@@ -203,7 +203,11 @@ def _graded_split(frequency_hz, gap_eps):
 
 
 def continuum_design(frequency_hz, *, samples=96, design="graded"):
-    """Adiabatic local-supermode phase design guide (not exact curved solution)."""
+    """Adiabatic local-supermode phase design guide (not an exact device solution)."""
+    if not math.isfinite(frequency_hz) or frequency_hz <= 0:
+        raise ValueError("positive finite frequency required")
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 2:
+        raise ValueError("at least two integer quadrature samples required")
     if design == "graded":
         eps = [
             1 + (1.05**2 - 1) * (0.5 - 0.5 * math.cos(math.pi * (j + 0.5) / samples))
