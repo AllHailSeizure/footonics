@@ -663,6 +663,7 @@ def mdm_report(config: MdmConfig, *, straight_only=False):
             **asdict(y),
             "passed": y.passed,
             "s_power": abs(y.s) ** 2,
+            "measurement_scope": "Finite zero-start pulses; S, conversion and contour are measured at their center frequency only. Not a calibrated broadband asymmetric device response.",
             "geometry": {
                 "nx": dg.nx,
                 "ny": dg.ny,
