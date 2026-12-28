@@ -1,0 +1,581 @@
+"""Exact Yee-discrete straight-guide modes, directional excitation and ports.
+
+Use a periodic transverse grid with matching uniform edge cladding. The
+frequency-domain Yee operators use omega_eff=2*sin(omega*dt/2)/dt and
+beta_eff=2*sin(beta*dx/2)/dx. Field profiles are on their native y offsets,
+at a common x/time phase reference. This is distinct from the semi-discrete
+PEC reference in waveguide.py and does not model a leaky/radiative port.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from collections.abc import Mapping
+from types import MappingProxyType
+
+import numpy as np
+
+from .fdtd import C0, EPSILON0, MU0, Grid2D, Yee2D
+from .fdtd.yee import CFL_SAFETY_FACTOR
+from .waveguide import _profile, _cladding_cells
+from .sources import _finite, _positive, _index, _OFFSETS
+
+
+def guide_permittivity(grid: Grid2D, polarization: str, epsilon_r):
+    """Grid-aligned y-cell dielectric profile, uniform along x."""
+    er = _profile(epsilon_r)
+    if grid.boundary != "periodic" or er.size != grid.ny:
+        raise ValueError("guide requires a periodic grid and ny cell samples")
+    ev = 0.5 * er + 0.5 * np.roll(er, 1)
+    if polarization == "TM_z":
+        fields = {"Ez": ev}
+    elif polarization == "TE_z":
+        fields = {"Ex": ev, "Ey": er}
+    else:
+        raise ValueError("polarization must be TM_z or TE_z")
+    return {
+        k: np.broadcast_to(v[None, :], grid.shape(k)).copy() for k, v in fields.items()
+    }
+
+
+def _freeze(a):
+    a.setflags(write=False)
+    return a
+
+
+@dataclass(frozen=True)
+class DiscreteGuideMode:
+    order: int
+    polarization: str
+    frequency_hz: float
+    beta_rad_m: float
+    beta_eff_rad_m: float
+    omega_eff_rad_s: float
+    cladding_decay_lengths: tuple[float, float]
+    relative_residual: float
+    fields: Mapping[str, np.ndarray]
+
+    @property
+    def electric(self):
+        return self.fields["Ez" if self.polarization == "TM_z" else "Ey"]
+
+    @property
+    def magnetic(self):
+        return -self.fields["Hy"] if self.polarization == "TM_z" else self.fields["Hz"]
+
+
+@dataclass(frozen=True)
+class DiscreteGuideBasis:
+    grid: Grid2D
+    polarization: str
+    epsilon_r: np.ndarray
+    frequency_hz: float
+    modes: tuple[DiscreteGuideMode, ...]
+
+    def select(self, order):
+        if isinstance(order, (bool, np.bool_)) or not isinstance(
+            order, (int, np.integer)
+        ):
+            raise ValueError("mode order must be an integer")
+        for m in self.modes:
+            if m.order == order:
+                return m
+        raise ValueError(f"mode order {order} is not a qualified guided Yee mode")
+
+
+def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
+    """Resolve qualified bound modes for the actual periodic Yee grid.
+
+    Rejects asymmetric periodic seam, below-light-line and aliased beta, and
+    candidate modes with <5 discrete e-foldings in either edge cladding or
+    relative eigensystem residual >1e-10. No outgoing radiation basis.
+    """
+    er = _profile(epsilon_r)
+    if grid.boundary != "periodic" or er.size != grid.ny or er[0] != er[-1]:
+        raise ValueError("periodic guide requires ny samples and equal edge cladding")
+    vmax = C0 / math.sqrt(float(np.min(er)))
+    cfl = (1 / math.hypot(1 / grid.dx, 1 / grid.dy)) / vmax
+    if grid.dt >= cfl or grid.dt > CFL_SAFETY_FACTOR * cfl:
+        raise ValueError("guide grid violates CFL")
+    f = _positive(frequency_hz, "frequency_hz")
+    if f * grid.dt >= 0.5 or not math.isfinite(f * grid.dt):
+        raise ValueError("tone outside temporal Nyquist")
+    omega_eff = 2 * math.sin(math.pi * f * grid.dt) / grid.dt
+    q0 = omega_eff * grid.dy / C0
+    ev = 0.5 * er + 0.5 * np.roll(er, 1)
+    n = er.size
+    eye = np.eye(n)
+    forward = np.roll(eye, -1, axis=0) - eye
+    backward = eye - np.roll(eye, 1, axis=0)
+    if polarization == "TM_z":
+        a = -forward.T @ forward + np.diag(q0 * q0 * ev)
+        b = np.ones(n)
+    elif polarization == "TE_z":
+        a = -backward.T @ (backward / ev[:, None]) + q0 * q0 * eye
+        b = 1 / er
+    else:
+        raise ValueError("polarization must be TM_z or TE_z")
+    scale = 1 / np.sqrt(b)
+    sym = scale[:, None] * a * scale[None, :]
+    if not np.isfinite(sym).all():
+        raise ValueError("nonfinite Yee eigenproblem")
+    vals, vecs = np.linalg.eigh(0.5 * sym + 0.5 * sym.T)
+    lower = q0 * q0 * er[0]
+    upper = q0 * q0 * max(er)
+    margin = 64 * np.finfo(float).eps * max(1.0, upper)
+    left, right = _cladding_cells(er)
+    modes = []
+    order = 0
+    if left < n:
+        for i in range(n - 1, -1, -1):
+            q2 = float(vals[i])
+            if not lower + margin < q2 <= upper + margin:
+                continue
+            this_order = order
+            order += 1
+            beta_eff = math.sqrt(q2) / grid.dy
+            arg = beta_eff * grid.dx / 2
+            if not 0 < arg < 1:
+                continue
+            beta = 2 * math.asin(arg) / grid.dx
+            decay = 2 * math.asinh(math.sqrt(q2 - lower) / 2)
+            lengths = (left * decay, right * decay)
+            if min(lengths) < 5:
+                continue
+            u = scale * vecs[:, i]
+            u /= max(abs(u))
+            if u[np.argmax(abs(u))] < 0:
+                u = -u
+            res = float(
+                np.linalg.norm(a @ u - q2 * b * u)
+                / max(
+                    np.linalg.norm(a @ u) + np.linalg.norm(q2 * b * u),
+                    np.finfo(float).tiny,
+                )
+            )
+            if not math.isfinite(res) or res > 1e-10:
+                continue
+            if polarization == "TM_z":
+                fields = {
+                    "Ez": u.astype(complex),
+                    "Hx": -1j * (forward @ u) / (grid.dy * omega_eff * MU0),
+                    "Hy": -beta_eff * u.astype(complex) / (omega_eff * MU0),
+                }
+                power = -0.5 * grid.dy * np.vdot(fields["Hy"], fields["Ez"]).real
+            else:
+                fields = {
+                    "Hz": u.astype(complex),
+                    "Ex": 1j * (backward @ u) / (grid.dy * omega_eff * EPSILON0 * ev),
+                    "Ey": beta_eff * u.astype(complex) / (omega_eff * EPSILON0 * er),
+                }
+                power = 0.5 * grid.dy * np.vdot(fields["Hz"], fields["Ey"]).real
+            if not math.isfinite(power) or power <= 0:
+                raise ValueError("Yee mode forward power not finite and positive")
+            fields = MappingProxyType(
+                {k: _freeze(v / math.sqrt(power)) for k, v in fields.items()}
+            )
+            modes.append(
+                DiscreteGuideMode(
+                    this_order,
+                    polarization,
+                    f,
+                    beta,
+                    beta_eff,
+                    omega_eff,
+                    lengths,
+                    res,
+                    fields,
+                )
+            )
+    return DiscreteGuideBasis(grid, polarization, _freeze(er), f, tuple(modes))
+
+
+def _check_stencil(solver, basis, i):
+    if (
+        not isinstance(solver, Yee2D)
+        or solver.grid != basis.grid
+        or solver.polarization != basis.polarization
+    ):
+        raise ValueError("basis and Yee solver grid/polarization mismatch")
+    expected = guide_permittivity(solver.grid, solver.polarization, basis.epsilon_r)
+    if any(
+        not np.array_equal(a[i - 1 : i + 1], expected[k][i - 1 : i + 1])
+        for k, a in solver.epsilon_r.items()
+    ):
+        raise ValueError("source/port guide material mismatch")
+
+
+class GuidedSource:
+    """One or two TFSF planes exciting selected Yee mode at each tone.
+
+    A tone's amplitude has units sqrt(W/m); profiles are normalized to unit
+    forward modal power. Multi-tone profiles are individually solved, not a
+    fixed central-frequency approximation. For a packet the finite tone
+    spacing implies recurrence; choose delay/window and source stop to avoid it.
+    """
+
+    def __init__(
+        self, solver, epsilon_r, *, order, frequencies_hz, amplitudes, start, stop=None
+    ):
+        self.solver = solver
+        self.grid = solver.grid
+        self.polarization = solver.polarization
+        self.start = _index(start, self.grid, "start")
+        self.stop = None if stop is None else _index(stop, self.grid, "stop")
+        if self.stop is not None and self.stop < self.start + 2:
+            raise ValueError("stop must lie at least two cells beyond start")
+        self.bases = tuple(
+            discrete_guide_basis(self.grid, self.polarization, epsilon_r, f)
+            for f in frequencies_hz
+        )
+        if not self.bases:
+            raise ValueError("need at least one tone")
+        if any(
+            a.frequency_hz >= b.frequency_hz for a, b in zip(self.bases, self.bases[1:])
+        ):
+            raise ValueError("source tones must be strictly increasing")
+        self.modes = tuple(b.select(order) for b in self.bases)
+        self.amplitudes = np.array(amplitudes, dtype=complex, copy=True)
+        if (
+            self.amplitudes.shape != (len(self.modes),)
+            or not np.isfinite(self.amplitudes).all()
+        ):
+            raise ValueError("one finite complex amplitude per tone")
+        _check_stencil(solver, self.bases[0], self.start)
+        if self.stop is not None:
+            _check_stencil(solver, self.bases[0], self.stop)
+        # Mode signs from independent eigendecompositions may differ by pi,
+        # especially for odd modes. Align to central mode using scalar profile
+        # overlap; refuse ambiguous crossing/reordering rather than silently
+        # superpose a different physical mode.
+        ref = self.modes[len(self.modes) // 2].electric
+        signs = []
+        for m in self.modes:
+            g = m.electric
+            ov = np.vdot(ref, g) / (np.linalg.norm(ref) * np.linalg.norm(g))
+            if abs(ov) < 0.5:
+                raise ValueError("ambiguous mode identity across band")
+            signs.append(np.conj(ov) / abs(ov))
+        self.amplitudes *= np.array(signs)
+        self.amplitudes.setflags(write=False)
+        self._omega = 2 * math.pi * np.array([m.frequency_hz for m in self.modes])
+        self._beta = np.array([m.beta_rad_m for m in self.modes])
+        self._fields = {
+            k: np.stack([m.fields[k] for m in self.modes]) for k in solver.components
+        }
+
+    @classmethod
+    def harmonic(
+        cls, solver, epsilon_r, *, order, frequency_hz, start, stop=None, amplitude=1
+    ):
+        return cls(
+            solver,
+            epsilon_r,
+            order=order,
+            frequencies_hz=[frequency_hz],
+            amplitudes=[amplitude],
+            start=start,
+            stop=stop,
+        )
+
+    @classmethod
+    def pulse(
+        cls,
+        solver,
+        epsilon_r,
+        *,
+        order,
+        frequency_hz,
+        sigma_hz,
+        delay_s,
+        start,
+        stop=None,
+        amplitude=1,
+        tones=41,
+    ):
+        f = _positive(frequency_hz, "frequency_hz")
+        s = _positive(sigma_hz, "sigma_hz")
+        delay = _positive(delay_s, "delay_s")
+        if (
+            isinstance(tones, bool)
+            or not isinstance(tones, int)
+            or tones < 3
+            or tones % 2 != 1
+        ):
+            raise ValueError("tones must be odd integer >=3")
+        offsets = np.linspace(-6, 6, tones)
+        freqs = f + s * offsets
+        weights = np.exp(-0.5 * offsets**2)
+        weights /= weights.sum()
+        return cls(
+            solver,
+            epsilon_r,
+            order=order,
+            frequencies_hz=freqs,
+            amplitudes=amplitude * weights * np.exp(2j * math.pi * freqs * delay),
+            start=start,
+            stop=stop,
+        )
+
+    def fields_at(self, component, x_indices, time_s):
+        ox, _ = _OFFSETS[component]
+        x = (np.asarray(x_indices) + ox - self.start) * self.grid.dx
+        phase = self._beta[:, None] * x[None, :] - self._omega[:, None] * time_s
+        return np.real(
+            (self.amplitudes[:, None] * np.exp(1j * phase)).T @ self._fields[component]
+        )
+
+    def initial_state(self):
+        """Exact steady or packet reference, not a zero-start launch."""
+        if self.stop is None:
+            raise ValueError("masked reference requires two planes")
+        exp = guide_permittivity(self.grid, self.polarization, self.bases[0].epsilon_r)
+        if any(not np.array_equal(a, exp[k]) for k, a in self.solver.epsilon_r.items()):
+            raise ValueError("reference initialization requires uniform x guide")
+        x = np.arange(self.grid.nx)
+        mask = (x >= self.start) & (x < self.stop)
+        fields = {
+            k: self.fields_at(k, x, -self.grid.dt / 2 if k.startswith("H") else 0)
+            * mask[:, None]
+            for k in self.solver.components
+        }
+        return self.solver.initial_state(**fields)
+
+    def corrections(self, state):
+        n = state.step_index
+        if (
+            isinstance(n, (bool, np.bool_))
+            or not isinstance(n, (int, np.integer))
+            or n < 0
+        ):
+            raise ValueError("nonnegative integer Yee step required")
+        t = n * self.grid.dt
+        e, h, sign = (
+            ("Ez", "Hy", 1) if self.polarization == "TM_z" else ("Ey", "Hz", -1)
+        )
+        dh = np.zeros(self.grid.shape(h))
+        de = np.zeros(self.grid.shape(e))
+        planes = [(self.start, -1)]
+        if self.stop is not None:
+            planes.append((self.stop, 1))
+        for i, s in planes:
+            dh[i - 1] = (
+                s
+                * sign
+                * self.grid.dt
+                / (MU0 * self.grid.dx)
+                * self.fields_at(e, [i], t)[0]
+            )
+            de[i] = (
+                s
+                * sign
+                * self.grid.dt
+                / (EPSILON0 * self.solver.epsilon_r[e][i] * self.grid.dx)
+                * self.fields_at(h, [i - 1], t + self.grid.dt / 2)[0]
+            )
+        return {h: dh}, {e: de}
+
+    def step(self, solver, state):
+        if solver is not self.solver:
+            raise ValueError("source solver mismatch")
+        dh, de = self.corrections(state)
+        return solver.step(state, magnetic_correction=dh, electric_correction=de)
+
+    def resolved_config(self):
+        """Serializable guide geometry, plane references and tone phasors."""
+        return {
+            "start": self.start,
+            "stop": self.stop,
+            "polarization": self.polarization,
+            "grid": {
+                "nx": self.grid.nx,
+                "ny": self.grid.ny,
+                "dx_m": self.grid.dx,
+                "dy_m": self.grid.dy,
+                "dt_s": self.grid.dt,
+            },
+            "epsilon_r_cells": self.bases[0].epsilon_r.tolist(),
+            "tones": [
+                {
+                    "order": m.order,
+                    "frequency_hz": m.frequency_hz,
+                    "beta_rad_m": m.beta_rad_m,
+                    "amplitude_real_sqrt_w_m": float(a.real),
+                    "amplitude_imag_sqrt_w_m": float(a.imag),
+                }
+                for m, a in zip(self.modes, self.amplitudes)
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class GuidedSpectrum:
+    frequency_hz: float
+    mode_orders: tuple[int, ...]
+    forward: np.ndarray
+    backward: np.ndarray
+    forward_power_w_m: np.ndarray
+    backward_power_w_m: np.ndarray
+    raw_signed_power_w_m: float
+    unassigned_raw_signed_power_w_m: float
+
+
+def decompose_guided(basis, electric, magnetic):
+    """Flux overlaps at an x-plane from raw E and collocated signed H.
+
+    Projection for unit-power modes: e=dy/2 <H_m,E>, h=dy/2 <E_m,H>/c_m
+    where c_m=cos(beta dx/2)cos(omega dt/2). Then (e±h)/2 is directional
+    amplitude. Net raw residual is not a separate radiative power measurement.
+    """
+    e = np.asarray(electric, dtype=complex)
+    h = np.asarray(magnetic, dtype=complex)
+    if (
+        e.shape != (basis.grid.ny,)
+        or h.shape != e.shape
+        or not (np.isfinite(e).all() and np.isfinite(h).all())
+    ):
+        raise ValueError("finite plane phasors at each y sample required")
+    forward = []
+    backward = []
+    raw_modal = 0.0
+    for m in basis.modes:
+        c = math.cos(m.beta_rad_m * basis.grid.dx / 2) * math.cos(
+            math.pi * m.frequency_hz * basis.grid.dt
+        )
+        if c <= 0:
+            raise ValueError("singular collocation factor")
+        ep = 0.5 * basis.grid.dy * np.vdot(m.magnetic, e)
+        hp = 0.5 * basis.grid.dy * np.vdot(m.electric, h) / c
+        f = (ep + hp) / 2
+        b = (ep - hp) / 2
+        forward.append(f)
+        backward.append(b)
+        raw_modal += c * (abs(f) ** 2 - abs(b) ** 2)
+    f = np.asarray(forward, dtype=complex)
+    b = np.asarray(backward, dtype=complex)
+    raw = float(0.5 * basis.grid.dy * np.vdot(h, e).real)
+    if (
+        not np.isfinite(f).all()
+        or not np.isfinite(b).all()
+        or not math.isfinite(raw - raw_modal)
+    ):
+        raise ValueError("nonfinite guided spectrum")
+    return GuidedSpectrum(
+        basis.frequency_hz,
+        tuple(m.order for m in basis.modes),
+        f,
+        b,
+        abs(f) ** 2,
+        abs(b) ** 2,
+        raw,
+        raw - raw_modal,
+    )
+
+
+@dataclass(frozen=True)
+class CalibratedModalTransfer:
+    usable: bool
+    amplitude: complex
+    power_ratio: float
+
+
+def calibrated_modal_transfer(
+    reference,
+    observed,
+    order,
+    *,
+    incident_floor_w_m=1e-18,
+    reference_band_peak_w_m=None,
+    relative_floor=1e-6,
+):
+    """Reference-normalized forward coefficient with explicit incident floor.
+
+    Reference/observed must be at the same frequency, same physical mode
+    order and identical observation windows. A band reference peak can be
+    passed to enforce a relative floor across an independently measured band.
+    Coefficient includes local plane-to-plane phase, not de-embedded phase.
+    """
+    if reference.frequency_hz != observed.frequency_hz:
+        raise ValueError("modal reference frequency mismatch")
+    if order not in reference.mode_orders or order not in observed.mode_orders:
+        raise ValueError("mode is not available in both spectra")
+    floor = _positive(incident_floor_w_m, "incident_floor_w_m")
+    relative = _finite(relative_floor, "relative_floor")
+    if not 0 <= relative <= 1:
+        raise ValueError("relative_floor must lie in [0,1]")
+    ri = reference.mode_orders.index(order)
+    oi = observed.mode_orders.index(order)
+    incident = float(reference.forward_power_w_m[ri])
+    peak = (
+        incident
+        if reference_band_peak_w_m is None
+        else _positive(reference_band_peak_w_m, "reference_band_peak_w_m")
+    )
+    if incident < max(floor, relative * peak):
+        return CalibratedModalTransfer(
+            False, complex(float("nan"), float("nan")), float("nan")
+        )
+    ratio = complex(observed.forward[oi] / reference.forward[ri])
+    return CalibratedModalTransfer(True, ratio, abs(ratio) ** 2)
+
+
+class GuidedMonitor:
+    """Record contiguous full Yee steps and collocated tangential y profiles."""
+
+    def __init__(self, solver, basis, x_index):
+        self.basis = basis
+        self.grid = basis.grid
+        self.x_index = _index(x_index, self.grid, "x_index")
+        _check_stencil(solver, basis, self.x_index)
+        self._steps = []
+        self._e = []
+        self._h = []
+
+    def record(self, before, after):
+        n = before.step_index
+        if (
+            not isinstance(n, (int, np.integer))
+            or isinstance(n, (bool, np.bool_))
+            or n < 0
+            or after.step_index != n + 1
+            or (self._steps and n != self._steps[-1] + 1)
+        ):
+            raise ValueError("monitor needs contiguous complete Yee steps")
+        e, h, sign = (
+            ("Ez", "Hy", -1) if self.basis.polarization == "TM_z" else ("Ey", "Hz", 1)
+        )
+        i = self.x_index
+
+        def row(state, k, j):
+            a = np.asarray(state.fields[k])
+            if (
+                a.shape != self.grid.shape(k)
+                or np.iscomplexobj(a)
+                or not np.isfinite(a[j]).all()
+            ):
+                raise ValueError("invalid monitor field")
+            return a[j]
+
+        ep = np.array(row(before, e, i), copy=True)
+        hp = (
+            sign * 0.25 * sum(row(s, h, j) for s in (before, after) for j in (i - 1, i))
+        )
+        self._steps.append(int(n))
+        self._e.append(ep)
+        self._h.append(hp)
+
+    def spectrum(self, basis=None):
+        """Identical rectangular windows for comparisons; local x phase retained."""
+        basis = self.basis if basis is None else basis
+        if (
+            basis.grid != self.grid
+            or basis.polarization != self.basis.polarization
+            or not np.array_equal(basis.epsilon_r, self.basis.epsilon_r)
+        ):
+            raise ValueError("monitor basis material/grid mismatch")
+        if len(self._steps) < 2:
+            raise ValueError("at least two contiguous samples required")
+        t = np.asarray(self._steps) * self.grid.dt
+        w = 2 / len(t) * np.exp(2j * math.pi * basis.frequency_hz * t)
+        return decompose_guided(basis, w @ np.asarray(self._e), w @ np.asarray(self._h))
