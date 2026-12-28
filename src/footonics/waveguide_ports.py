@@ -565,6 +565,18 @@ class GuidedMonitor:
         self._e.append(ep)
         self._h.append(hp)
 
+    @property
+    def times_s(self):
+        """Actual contiguous integer-step times (seconds)."""
+        return np.asarray(self._steps, dtype=float) * self.grid.dt
+
+    @property
+    def instantaneous_power_w_m(self):
+        """Raw signed colocated Poynting flux, independent of modal overlap."""
+        if not self._steps:
+            return np.empty(0)
+        return self.grid.dy * np.sum(np.asarray(self._e) * np.asarray(self._h), axis=1)
+
     def spectrum(self, basis=None):
         """Identical rectangular windows for comparisons; local x phase retained."""
         basis = self.basis if basis is None else basis
