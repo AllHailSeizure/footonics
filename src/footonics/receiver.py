@@ -327,8 +327,10 @@ def compare_waveforms(grid, launched, received, *, floor_w_m=1e-18):
 
     The delay is only identifiable modulo the tone period; report centered
     principal delay from unwrapped relative phase and reject weak/gapped bands.
-    Distortion is normalized complex residual after fitting constant gain and
-    this physical linear phase, not a rephasing of individual coefficients.
+    Distortion is normalized complex residual over the same qualified bins
+    after fitting constant gain and this physical linear phase, not a
+    rephasing of individual coefficients. Coverage reports how much total
+    measured line power remains inside the fitted band.
     """
     a, b = _readonly(launched, complex), _readonly(received, complex)
     if a.shape != grid.frequencies_hz.shape or b.shape != a.shape:
@@ -342,13 +344,22 @@ def compare_waveforms(grid, launched, received, *, floor_w_m=1e-18):
     phase = np.unwrap(np.angle(b[usable] / a[usable]))
     slope = np.polyfit(x, phase, 1)[0]
     delay = slope / (2 * math.pi * grid.spacing_hz)
-    aligned = a * np.exp(2j * math.pi * (grid.frequencies_hz - grid.carrier_hz) * delay)
-    gain = np.vdot(aligned, b) / np.vdot(aligned, aligned)
-    distortion = float(np.linalg.norm(b - gain * aligned) / np.linalg.norm(b))
+    aligned = a[usable] * np.exp(
+        2j * math.pi * (grid.frequencies_hz[usable] - grid.carrier_hz) * delay
+    )
+    observed = b[usable]
+    gain = np.vdot(aligned, observed) / np.vdot(aligned, aligned)
+    distortion = float(
+        np.linalg.norm(observed - gain * aligned) / np.linalg.norm(observed)
+    )
+    launch_coverage = float(np.sum(abs(a[usable]) ** 2) / np.sum(abs(a) ** 2))
+    received_coverage = float(np.sum(abs(observed) ** 2) / np.sum(abs(b) ** 2))
     return {
         "delay_s": float(delay),
         "delay_period_s": grid.period_s,
         "complex_gain": complex(gain),
         "normalized_distortion": distortion,
         "usable_bins": tuple(int(i) for i in usable),
+        "launch_usable_power_fraction": launch_coverage,
+        "received_usable_power_fraction": received_coverage,
     }

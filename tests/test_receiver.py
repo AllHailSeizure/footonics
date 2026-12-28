@@ -255,3 +255,18 @@ def test_eight_bin_sign_flip_false_delay_control():
     assert np.argmax(abs(original)) == 0
     assert np.argmax(abs(flipped)) == 4
     assert np.mean(abs(original) ** 2) == pytest.approx(np.mean(abs(flipped) ** 2))
+
+
+def test_waveform_fits_only_usable_bins_but_reports_coverage():
+    grid = SpectralGrid(np.arange(10, 15) * 1e12)
+    a = np.asarray([100, 1, 1, 1, 0])
+    b = np.asarray([0, 1, 1, 1, 0])
+    m = compare_waveforms(grid, a, b)
+    assert m["usable_bins"] == (1, 2, 3)
+    assert m["complex_gain"] == pytest.approx(1)
+    assert m["normalized_distortion"] < 1e-12
+    assert m["launch_usable_power_fraction"] == pytest.approx(3 / 10003)
+    assert m["received_usable_power_fraction"] == pytest.approx(1)
+    # A substantial actual amplitude distortion inside the usable band remains visible.
+    m = compare_waveforms(grid, a, [0, 1, 2, 1, 0])
+    assert m["normalized_distortion"] > 0.2
