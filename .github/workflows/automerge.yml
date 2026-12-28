@@ -1,4 +1,6 @@
-# Maintainer-authorized automerge, only after current-head Codex clearance and CI.
+# Opt in to the shared AllHailSeizure automerge gate.
+# Squash-merges an open, non-draft, same-repo PR labelled `automerge`
+# once the required CI checks succeeded on the head SHA.
 name: Automerge
 
 on:
