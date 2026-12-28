@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Real
 
 import numpy as np
 
@@ -43,7 +44,12 @@ class MdmConfig:
     extra_cladding_wavelengths: int = 0
 
     def __post_init__(self):
-        if not math.isfinite(self.wavelength_m) or self.wavelength_m <= 0:
+        if (
+            isinstance(self.wavelength_m, (bool, np.bool_))
+            or not isinstance(self.wavelength_m, Real)
+            or not math.isfinite(self.wavelength_m)
+            or self.wavelength_m <= 0
+        ):
             raise ValueError("finite positive vacuum wavelength required")
         if (
             type(self.cells_per_wavelength) is not int
@@ -472,6 +478,8 @@ def asymmetric_mdm(config: MdmConfig) -> MixedDevice:
 
     Use M2's independent closed flux contour, not a power-deficit-inferred
     radiation estimator. The signed x nonmodal residual is kept separately.
+    The verified reference shifted device is TM_z. TE_z may require wider
+    cladding and is never allowed to bypass the guided-source aperture gate.
     The identical material profiles at both physical reference planes allow
     canonical gauge transformation for all incident/reflected/output modes.
     """
@@ -603,6 +611,8 @@ def mdm_report(config: MdmConfig, *, straight_only=False):
             **asdict(x),
             "passed": x.passed,
             "channels": channels,
+            "reported_power_floor_w_m": 1e-18,
+            "phase_convention": "exp(i beta x - i omega t); canonical per-mode across-frequency gauge; absolute local reference planes retained",
             "differential_delay_s": x.differential_delay_s,
             "continuum_differential_delay_s": x.continuum_differential_delay_s,
             "differential_delay_relative_error": abs(
@@ -707,7 +717,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cells-per-wavelength", type=int, default=16)
-    parser.add_argument("--polarization", choices=("TM_z", "TE_z"), default="TM_z")
+    parser.add_argument(
+        "--polarization",
+        choices=("TM_z", "TE_z"),
+        default="TM_z",
+        help="TM_z shifted device reference; TE_z straight validation (shifted run may require extra cladding)",
+    )
     parser.add_argument("--extra-cladding", type=int, default=0)
     parser.add_argument("--straight-only", action="store_true")
     args = parser.parse_args()
