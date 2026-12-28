@@ -277,6 +277,9 @@ def _slot_delay(run, reference, grid):
         "modal_phase_slope_s": phase["delay_s"],
         "phase_distortion": phase["normalized_distortion"],
         "phase_floor_w_m": floor,
+        "phase_usable_bins": phase["usable_bins"],
+        "phase_launch_usable_power_fraction": phase["launch_usable_power_fraction"],
+        "phase_received_usable_power_fraction": phase["received_usable_power_fraction"],
         "modal_relative_error": abs(measured - continuum) / continuum,
         "raw_relative_error": abs(raw - continuum) / continuum,
         "phase_relative_error": abs(phase["delay_s"] - continuum) / continuum,
@@ -441,6 +444,14 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
         for c in cases.values()
         for d in c["isolated_delay"]
     )
+    phase_coverage = min(
+        min(
+            d["phase_launch_usable_power_fraction"],
+            d["phase_received_usable_power_fraction"],
+        )
+        for c in cases.values()
+        for d in c["isolated_delay"]
+    )
     linear = max(c["output_complex_linearity_relative_error"] for c in cases.values())
     sep_leak = float(np.max(sep["isolated_adjacent_leakage_db"]))
     compressed_leak = float(np.max(comp["isolated_adjacent_leakage_db"]))
@@ -454,6 +465,7 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
         and raw_coverage < 0.01
         and negative < 0.01,
         "orthogonal_tone_window": leakage <= 1e-3,
+        "phase_fit_usable_band": phase_coverage >= 0.99,
         "coherent_complex_superposition": linear <= 0.02,
         "raw_flux_calibration": raw_balance <= 0.02 and unwanted <= 0.01,
     }
@@ -504,6 +516,7 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
             "separated_max_leakage_db": sep_leak,
             "compressed_max_leakage_db": compressed_leak,
             "max_delay_relative_error": delay_error,
+            "min_phase_fit_usable_power_fraction": phase_coverage,
             "max_launch_energy_relative_error": launch_error,
             "max_endpoint_energy_fraction": coverage,
             "max_raw_endpoint_fraction": raw_coverage,

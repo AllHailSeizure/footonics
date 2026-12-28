@@ -10,10 +10,12 @@ from footonics.tdm import TDMConfig, json_ready, run_tdm
 
 
 @pytest.fixture(scope="module")
-def physical():
+def physical(tmp_path_factory):
     # Exercise the default public JSON-safe report, then recover numerical
     # arrays for independent calculations below.
-    report = json.loads(json.dumps(run_tdm(), allow_nan=False))
+    path = tmp_path_factory.mktemp("tdm-report") / "report.json"
+    path.write_text(json.dumps(run_tdm(), allow_nan=False), encoding="utf-8")
+    report = json.loads(path.read_text(encoding="utf-8"))
 
     def decode(value):
         if isinstance(value, dict):
@@ -105,6 +107,8 @@ def test_actual_field_waveform_calibration_and_reference(physical):
             assert d["modal_relative_error"] <= 0.02
             assert d["raw_relative_error"] <= 0.02
             assert d["phase_relative_error"] <= 0.02
+            assert d["phase_launch_usable_power_fraction"] >= 0.99
+            assert d["phase_received_usable_power_fraction"] >= 0.99
             assert d["output_rms_duration_s"] > 0
             assert d["continuum_output_rms_duration_s"] > 0
             assert d["energy_output_input_ratio"] == pytest.approx(1, rel=0.02)
