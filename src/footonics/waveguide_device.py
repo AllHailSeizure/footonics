@@ -20,6 +20,7 @@ from .fdtd.pml import PML2D
 from .sources import _positive
 from .waveguide_ports import (
     discrete_guide_basis,
+    guided_phase_gauge,
     GuidedSource,
     GuidedMonitor,
     GuidedPMLDrive,
@@ -427,7 +428,15 @@ def ideal_coupler_scan(solver, epsilon_r, *, frequency_hz, planes, start, stop):
             raise ValueError("supermode parity is not even/odd")
         sign = 1 if np.sum(z[core]) > 0 else -1
         signs.append(sign)
-        amp = sign * np.exp(-1j * m.beta_rad_m * (a - start) * g.dx) / math.sqrt(2)
+        # The requested physical lobe sign is expressed in the raw basis.
+        # GuidedSource now accepts canonical coefficients; convert exactly
+        # once, otherwise independently gauged odd/even modes may swap bars.
+        gauge = guided_phase_gauge((basis,), m.order)[0]
+        amp = (
+            sign
+            * np.exp(-1j * m.beta_rad_m * (a - start) * g.dx)
+            / (math.sqrt(2) * gauge)
+        )
         sources.append(
             GuidedSource.harmonic(
                 solver,

@@ -19,7 +19,7 @@ F = C0 / WL
 
 
 @pytest.mark.parametrize("pol", ["TM_z", "TE_z"])
-@pytest.mark.parametrize("cpw", [16, 32])
+@pytest.mark.parametrize("cpw", [16, 24, 32])
 def test_independent_parallel_coupler_beat(pol, cpw):
     dx = WL / cpw
     width = 3 * cpw // 8
