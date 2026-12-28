@@ -665,7 +665,7 @@ def run_wdm(
         "window_leakage_bound": leakage,
         "incident_floor_w_m": POWER_FLOOR_W_M,
         "ratio_floor_relative_to_one_w_m_reference": POWER_FLOOR_W_M,
-        "s_column_rows": (
+        "calibrated_direction_rows": (
             "incident_forward",
             "reflected",
             "transmitted",
@@ -678,7 +678,12 @@ def run_wdm(
         "raw_simultaneous_windows": windows,
         "raw_contour_windows": contours,
         "raw_mode_flux_windows": raw_modes,
-        "s_column": s,
+        # True scattering column: one incident lower port, four outgoing
+        # physical modal port coordinates. Keep input and backwards-output
+        # diagnostics separately rather than calling them S entries.
+        "s_column": np.concatenate([s[1], s[2]], axis=1),
+        "scattering_ports": ("left_bar", "left_drop", "right_bar", "right_drop"),
+        "calibrated_directions": s,
         "rows": rows,
         "flux_accounting": fluxes,
         "max_steady_complex_error": steady_error,
