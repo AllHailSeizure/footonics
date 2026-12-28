@@ -579,3 +579,58 @@ class GuidedMonitor:
         t = np.asarray(self._steps) * self.grid.dt
         w = 2 / len(t) * np.exp(2j * math.pi * basis.frequency_hz * t)
         return decompose_guided(basis, w @ np.asarray(self._e), w @ np.asarray(self._h))
+
+
+class GuidedPMLDrive:
+    """Opt-in aperture for a guided source in a matched PML domain.
+
+    PML rejects corrections in damping cells. For a y absorber, a guided
+    transverse profile may have tiny but nonzero tails there. Measure the
+    relative L2 norm removed from *each tone's actual correction profile*
+    before any step; reject if above the stated conservative budget. Never
+    turn off the PML guard or call the aperture an exact source. Matched
+    undisturbed guide reference runs remain required for normalization.
+    """
+
+    def __init__(self, source: GuidedSource, pml, *, max_discarded_fraction=1e-6):
+        from .fdtd.pml import PML2D
+
+        if not isinstance(pml, PML2D) or pml.solver is not source.solver:
+            raise ValueError("guided source and PML solver mismatch")
+        limit = _positive(max_discarded_fraction, "max_discarded_fraction")
+        if limit > 1e-6:
+            raise ValueError(
+                "guide aperture may discard at most 1e-6 relative L2 per tone"
+            )
+        e, h = ("Ez", "Hy") if source.polarization == "TM_z" else ("Ey", "Hz")
+        self._masks = {e: pml.active_mask(e), h: pml.active_mask(h)}
+        planes = [source.start] if source.stop is None else [source.start, source.stop]
+        worst = 0.0
+        for i in planes:
+            me, mh = self._masks[e][i], self._masks[h][i - 1]
+            if np.all(me) or np.all(mh):
+                raise ValueError("guided source plane intersects x PML")
+            for mode in source.modes:
+                # de is proportional to tangential H / local electric eps;
+                # dh is proportional to tangential E. The factors dt/dx and
+                # MU0 cancel in these per-profile relative norms.
+                for profile, mask in (
+                    (mode.fields[h] / source.solver.epsilon_r[e][i], me),
+                    (mode.fields[e], mh),
+                ):
+                    norm = np.linalg.norm(profile)
+                    discarded = float(np.linalg.norm(profile[mask]) / norm)
+                    worst = max(worst, discarded)
+        if not math.isfinite(worst) or worst > limit:
+            raise ValueError(
+                "guide mode tails exceed permitted aperture truncation; increase cladding"
+            )
+        self.source = source
+        self.pml = pml
+        self.max_discarded_fraction = worst
+
+    def step(self, state):
+        dh, de = self.source.corrections(state)
+        for k, a in tuple(dh.items()) + tuple(de.items()):
+            a[self._masks[k]] = 0.0
+        return self.pml.step(state, magnetic_correction=dh, electric_correction=de)
