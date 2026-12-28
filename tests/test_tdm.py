@@ -75,6 +75,11 @@ def test_actual_field_waveform_calibration_and_reference(physical):
             assert np.max(abs(port["raw_electric_v_m"])) > 0
             assert np.max(abs(port["raw_signed_flux_w_m"])) > 0
             assert port["raw_vs_modal_relative_error"] < 0.02
+            np.testing.assert_allclose(
+                port["raw_forward_coefficients_sqrt_w_m"],
+                port["modal_coefficients_sqrt_w_m"] * port["modal_phase_gauge"],
+                atol=1e-12,
+            )
             # Direct complex synthesis and integrated Parseval, independent
             # of the FFT reconstruction used by the receiver.
             ref = (
@@ -151,3 +156,10 @@ def test_full_report_serializes_without_nonfinite_values(physical):
     assert (
         len(decoded["actual_runs"]["a"][0]["modal_coefficients_sqrt_w_m"]["real"]) == 31
     )
+
+
+def test_nonfinite_report_not_serialized():
+    with pytest.raises(ValueError, match="nonfinite"):
+        json_ready({"bad": np.array([np.inf])})
+    with pytest.raises(ValueError, match="nonfinite"):
+        json_ready(float("nan"))

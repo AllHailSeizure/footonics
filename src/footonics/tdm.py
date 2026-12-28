@@ -193,6 +193,18 @@ def _run(solver, er, grid, coefficients, start, stop, planes, steps):
                 "x_m": x,
                 "modal_coefficients_sqrt_w_m": band.amplitudes_sqrt_w_m,
                 "modal_phase_gauge": band.phase_gauge,
+                "raw_forward_coefficients_sqrt_w_m": np.array(
+                    [s.forward[i] for s, i in zip(spectra, indices)]
+                ),
+                "raw_backward_coefficients_sqrt_w_m": np.array(
+                    [s.backward[i] for s, i in zip(spectra, indices)]
+                ),
+                "raw_signed_spectral_power_w_m": np.array(
+                    [s.raw_signed_power_w_m for s in spectra]
+                ),
+                "unassigned_raw_signed_spectral_power_w_m": np.array(
+                    [s.unassigned_raw_signed_power_w_m for s in spectra]
+                ),
                 "source_beta_rad_m": np.array([m.beta_rad_m for m in source.modes]),
                 "window_leakage_bound": band.window_leakage_bound,
                 "window_start_s": band.window_start_s,
@@ -452,6 +464,11 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
         "config": asdict(config),
         "physical": {
             "carrier_hz": f,
+            "phasor_convention": "exp(i beta x - i omega t)",
+            "modal_amplitude_units": "sqrt(W/m)",
+            "energy_units": "J/m",
+            "coherence": "phase-locked coherent fields; powers are not summed for overlap",
+            "window": "one complete commensurate tone period, contiguous rectangular Yee samples",
             "epsilon_r_cells": er,
             "grid": {
                 "nx": g.nx,
@@ -504,13 +521,21 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
 def json_ready(value):
     """Export real arrays and labeled complex pairs without nonfinite values."""
     if isinstance(value, np.ndarray):
+        if not np.isfinite(value).all():
+            raise ValueError("nonfinite TDM report array")
         return _complex(value) if np.iscomplexobj(value) else value.tolist()
     if isinstance(value, (list, tuple)):
         return [json_ready(x) for x in value]
     if isinstance(value, dict):
         return {k: json_ready(v) for k, v in value.items()}
     if isinstance(value, np.generic):
-        return value.item()
+        return json_ready(value.item())
+    if isinstance(value, complex):
+        if not math.isfinite(value.real) or not math.isfinite(value.imag):
+            raise ValueError("nonfinite TDM report coefficient")
+        return {"real": value.real, "imag": value.imag}
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("nonfinite TDM report scalar")
     return value
 
 
