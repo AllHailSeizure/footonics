@@ -457,6 +457,12 @@ def _channel_report(s, frequencies, design_indices):
                 else None,
             }
         )
+    for row in rows:
+        for name in ("bar", "drop"):
+            xt = row[name]["crosstalk_db"]
+            # Positive desired-to-unwanted isolation, inverse crosstalk.
+            # A below-floor line remains unqualified instead of clipping dB.
+            row[name]["isolation_db"] = None if xt is None else -xt
     return rows
 
 
@@ -657,6 +663,15 @@ def run_wdm(
         "window_start_s": settle_periods / F0,
         "window_duration_s": window_periods / F0,
         "window_leakage_bound": leakage,
+        "incident_floor_w_m": POWER_FLOOR_W_M,
+        "ratio_floor_relative_to_one_w_m_reference": POWER_FLOOR_W_M,
+        "s_column_rows": (
+            "incident_forward",
+            "reflected",
+            "transmitted",
+            "output_backward",
+        ),
+        "localized_port_order": ("bar_lower", "drop_upper"),
         "port_localization": loc,
         "aperture_discarded_fraction": aperture,
         "source_phasors": phasors,
