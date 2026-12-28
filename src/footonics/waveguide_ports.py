@@ -191,6 +191,54 @@ def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
     return DiscreteGuideBasis(grid, polarization, _freeze(er), f, tuple(modes))
 
 
+def guided_phase_gauge(bases, order):
+    """Unit phasors mapping canonical coefficients into raw eigensolver bases.
+
+    Anchor the central mode's first sample above 90% of its maximum
+    tangential electric magnitude. Align each tone to that fixed profile,
+    rejecting poor or competing modal identity rather than removing phase
+    from the *signal*. Receiver raw coefficients are divided by these same
+    unit phasors. The gauge is local to the same guide, grid and band.
+    """
+    bases = tuple(bases)
+    if not bases:
+        raise ValueError("empty mode band")
+    central = bases[len(bases) // 2]
+    if any(
+        b.grid != central.grid
+        or b.polarization != central.polarization
+        or not np.array_equal(b.epsilon_r, central.epsilon_r)
+        for b in bases
+    ):
+        raise ValueError("mode band must share grid, material and polarization")
+    if any(a.frequency_hz >= b.frequency_hz for a, b in zip(bases, bases[1:])):
+        raise ValueError("mode band frequencies must be strictly increasing")
+    ref = central.select(order).electric
+    peak = np.max(abs(ref))
+    if not np.isfinite(peak) or peak == 0:
+        raise ValueError("invalid central mode profile")
+    anchor = np.flatnonzero(abs(ref) >= 0.9 * peak)[0]
+    ref = ref * np.conj(ref[anchor]) / abs(ref[anchor])
+    ref = ref / np.linalg.norm(ref)
+    factors = []
+    for basis in bases:
+        selected = basis.select(order)
+        profile = selected.electric
+        ov = np.vdot(ref, profile) / np.linalg.norm(profile)
+        competing = max(
+            (
+                abs(np.vdot(ref, m.electric)) / np.linalg.norm(m.electric)
+                for m in basis.modes
+                if m.order != order
+            ),
+            default=0.0,
+        )
+        if not np.isfinite(ov) or abs(ov) < 0.5 or abs(ov) - competing < 0.1:
+            raise ValueError("ambiguous mode identity across band")
+        factors.append(np.conj(ov) / abs(ov))
+    return _freeze(np.asarray(factors, dtype=complex))
+
+
 def _check_stencil(solver, basis, i):
     if (
         not isinstance(solver, Yee2D)
@@ -245,19 +293,9 @@ class GuidedSource:
         _check_stencil(solver, self.bases[0], self.start)
         if self.stop is not None:
             _check_stencil(solver, self.bases[0], self.stop)
-        # Mode signs from independent eigendecompositions may differ by pi,
-        # especially for odd modes. Align to central mode using scalar profile
-        # overlap; refuse ambiguous crossing/reordering rather than silently
-        # superpose a different physical mode.
-        ref = self.modes[len(self.modes) // 2].electric
-        signs = []
-        for m in self.modes:
-            g = m.electric
-            ov = np.vdot(ref, g) / (np.linalg.norm(ref) * np.linalg.norm(g))
-            if abs(ov) < 0.5:
-                raise ValueError("ambiguous mode identity across band")
-            signs.append(np.conj(ov) / abs(ov))
-        self.amplitudes *= np.array(signs)
+        # Source and receiver use the identical deterministic modal reference.
+        self.phase_gauge = guided_phase_gauge(self.bases, order)
+        self.amplitudes *= self.phase_gauge
         self.amplitudes.setflags(write=False)
         self._omega = 2 * math.pi * np.array([m.frequency_hz for m in self.modes])
         self._beta = np.array([m.beta_rad_m for m in self.modes])
@@ -396,15 +434,18 @@ class GuidedSource:
                 "dt_s": self.grid.dt,
             },
             "epsilon_r_cells": self.bases[0].epsilon_r.tolist(),
+            "phase_gauge": "central-first-90-percent-electric-anchor-v1",
             "tones": [
                 {
                     "order": m.order,
                     "frequency_hz": m.frequency_hz,
                     "beta_rad_m": m.beta_rad_m,
+                    "gauge_real": float(q.real),
+                    "gauge_imag": float(q.imag),
                     "amplitude_real_sqrt_w_m": float(a.real),
                     "amplitude_imag_sqrt_w_m": float(a.imag),
                 }
-                for m, a in zip(self.modes, self.amplitudes)
+                for m, a, q in zip(self.modes, self.amplitudes, self.phase_gauge)
             ],
         }
 
