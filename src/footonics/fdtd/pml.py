@@ -15,12 +15,15 @@ itself: convergence of measured reflection/transmission is required.
 The analytic target is a normal-incidence continuum round-trip power
 estimate, not a numerical reflection guarantee. Finite-grid, finite
 thickness, glancing incidence and evanescent fields can give mismatch.
-Only linear isotropic lossless nonmagnetic interior media, with
-homogeneous material in each active strip and its adjacent samples,
-are supported. No material interface may cut through an active strip.
-A dielectric step inside x-only PML may have different homogeneous
-permittivities in the left/right strips. Sources must be outside the
-layers; transverse direction is periodic unless its own PML is enabled.
+Only linear isotropic lossless nonmagnetic media are supported. By default
+material must be homogeneous in each active strip and its adjacent samples.
+The opt-in allow_stratified_x extension permits a grid-aligned y-varying
+profile that is invariant along x throughout each x-normal strip and its
+adjacent samples, with compatible isotropic Yee material sampling. The
+active y strips must still be homogeneous, including corners. No interface
+normal to an active strip may enter that strip. Left/right x strips may
+have different profiles; any artificial periodic seam is behind both
+absorbers. Direct source corrections must vanish in all active layers.
 """
 from __future__ import annotations
 
@@ -68,7 +71,8 @@ class PML2D:
     """
 
     def __init__(self, solver: Yee2D, *, thickness_x: int, thickness_y: int,
-                 target_reflection_power: float = 1e-10, grading_order: int = 3):
+                 target_reflection_power: float = 1e-10, grading_order: int = 3,
+                 allow_stratified_x: bool = False):
         if not isinstance(solver, Yee2D) or solver.grid.boundary != "periodic":
             raise ValueError("PML requires a periodic Yee2D sampling grid")
         if (isinstance(grading_order, (bool, np.bool_)) or not isinstance(grading_order, Integral)
@@ -88,6 +92,9 @@ class PML2D:
         self.target_reflection_power = float(target_reflection_power)
         self.grading_order = int(grading_order)
         self._longitudinal = "Ez" if self.polarization == "TM_z" else "Hz"
+        if not isinstance(allow_stratified_x, (bool, np.bool_)):
+            raise ValueError("allow_stratified_x must be boolean")
+        self.allow_stratified_x = bool(allow_stratified_x)
         self._validate_material_strips()
         self._rate = {}
         self._coeff = {}
@@ -123,6 +130,21 @@ class PML2D:
             if not count:
                 continue
             for right in (False,True):
+                if axis == 0 and self.allow_stratified_x:
+                    profiles = {}
+                    for name, a in eps.items():
+                        side = a[-count-1:] if right else a[:count+1]
+                        if not np.all(side == side[0]):
+                            raise ValueError("material must be x-invariant in each stratified x PML strip and adjacent samples")
+                        profiles[name] = side[0]
+                    # For TE_z, Ey is at a y centre and Ex at a y vertex.
+                    # Only documented arithmetic-dual-volume Yee sampling
+                    # of an isotropic y-cell profile is admitted here.
+                    if self.polarization == "TE_z":
+                        ey = profiles["Ey"]
+                        if not np.array_equal(profiles["Ex"], .5*ey + .5*np.roll(ey, 1)):
+                            raise ValueError("stratified x PML requires compatible isotropic Yee material sampling")
+                    continue
                 samples = []
                 for a in eps.values():
                     a = np.moveaxis(a,axis,0)
@@ -138,6 +160,12 @@ class PML2D:
         if (component,axis) not in self._rate:
             raise ValueError("unknown component or axis")
         return np.broadcast_to(self._rate[component,axis],self.grid.shape(component)).copy()
+
+    def active_mask(self, component: str) -> np.ndarray:
+        """Copy of active damping samples at a component's own Yee locations."""
+        if component not in self._layer:
+            raise ValueError("unknown PML component")
+        return self._layer[component].copy()
 
     def initial_state(self, **fields) -> PMLState:
         """Create a step-zero state with no fields inside the damping strips.
