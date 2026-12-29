@@ -1,6 +1,6 @@
 # Footonics
 
-Footonics is a research-oriented photonics simulation laboratory for exploring how electromagnetic waves carry information through optical systems, with an emphasis on quantitative validation and experimental comparisons.
+Footonics is a research-oriented photonics simulation laboratory for exploring how electromagnetic waves carry information through optical systems, emphasizing quantitative validation and experimental comparisons.
 
 ## Implemented
 
