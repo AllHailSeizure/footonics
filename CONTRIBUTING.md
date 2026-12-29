@@ -12,13 +12,28 @@
 
 All changes after the initial bootstrap go through a pull request targeting `master`. Small, independently reviewable changes are preferred.
 
+**Review scope.** The full current-head Codex review loop applies to all
+substantive changes, including code, physics, numerical methods, data,
+tests, CI, dependencies, security, governance, and releases. A narrow
+documentation exception is available only for a complete same-repository
+textual diff modifying existing regular non-executable README.md or
+Markdown below docs/ (at most ten files and 200 changed lines, with no
+additions/deletions/renames of files or mode changes). Governance, security,
+license, release, benchmark, test, verification, research and report paths
+are excluded. Explicit review requests and unresolved findings still require
+review. If eligibility is unclear or the gate cannot verify the diff, use
+full review. Wait for the required Codex check's explicit documentation
+exemption, all required CI, and maintainer merge authorization before merging
+an exempt PR. This is not a review approval or a bypass.
+
+
 1. Branch from current `master`, implement the issue, and run the relevant fast offline tests and hygiene checks. Open a PR with `Closes #<issue-number>` when appropriate. Report the validation actually run and any limitations.
-2. **As soon as the PR is ready, the contributing agent must comment exactly `@codex review` on the PR.** Wait for Codex's review; CI alone is not approval.
+2. **For non-exempt PRs, as soon as the PR is ready, the contributing agent must comment exactly `@codex review` on the PR.** Wait for Codex's review; CI alone is not approval.
 3. Address every actionable finding with a fix and regression test where appropriate. Reply to review threads with what changed, or explain with evidence if a finding does not apply. Push the fixes.
 4. **Comment `@codex review` again after the push.** Repeat review → fix → test → push → review until Codex explicitly reports a green light on the *current head commit* (completed code review and no unresolved findings). A previous review is stale after any new commit or base-branch update. Never treat a missing response, a request acknowledgement, or green CI as a green light.
-5. Merge only when required CI is green, Codex has cleared the current head, and the maintainer's merge authorization is present. Do not add `automerge` before those conditions are met; agents must not bypass protection. The shared automerge workflow is an opt-in, not permission to self-approve.
+5. For a non-exempt PR, merge only when required CI is green, Codex has cleared the current head, and the maintainer's merge authorization is present. Do not add `automerge` before those conditions are met; agents must not bypass protection. The shared automerge workflow is an opt-in, not permission to self-approve.
 
-The `Codex review gate` check reconciles the Codex connector's current-head review summary. If the bot does not respond or the check cannot see a matching completed summary, keep the PR open. The repository owner may need to enable Codex review for the repository in Codex settings. The optional `review` label shortcut requires a separately configured `CODEX_REVIEW_TOKEN`; the direct comment works independently when the app is enabled.
+For non-exempt PRs, the `Codex review gate` check reconciles the Codex connector's current-head review summary. If the bot does not respond or the check cannot see a matching completed summary, keep the PR open. The repository owner may need to enable Codex review for the repository in Codex settings. The optional `review` label shortcut requires a separately configured `CODEX_REVIEW_TOKEN`; the direct comment works independently when the app is enabled.
 
 ## Verification and releases
 
