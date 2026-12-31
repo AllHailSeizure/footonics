@@ -359,3 +359,62 @@ def test_cw_leakage_near_dc_and_nyquist():
     for frequency in (0, 0.5):
         with pytest.raises(ValueError, match="DC and Nyquist"):
             window.conjugate_leakage(frequency)
+
+
+@pytest.mark.parametrize("pol", ["TM_z", "TE_z"])
+def test_unresolved_yee_mode_identity_preserves_other_orders(pol):
+    """Actual Yee eigensystems; no mocked eigenpairs or arbitrary parity test."""
+    dx = WL / 16
+    outer = np.ones(96)
+    core = np.full(6, 2.25)
+
+    def basis(er):
+        g = Grid2D(32, len(er), dx, dx, 1 / (45 * F))
+        return discrete_guide_basis(g, pol, er, F)
+
+    close = basis(np.r_[outer, core, np.ones(16), core, outer])
+    assert tuple(m.order for m in close.modes) == (0, 1)
+    assert not close.unresolved_identity_orders
+    assert close.select(0).beta_rad_m > close.select(1).beta_rad_m
+    for m in close.modes:
+        reflected = (
+            np.roll(m.electric[::-1], 1) if pol == "TM_z" else m.electric[::-1]
+        )
+        expected_parity = 1 if m.order == 0 else -1
+        assert (
+            np.linalg.norm(m.electric - expected_parity * reflected)
+            / np.linalg.norm(m.electric)
+            < 1e-7
+        )
+
+    far = basis(np.r_[outer, core, np.ones(128), core, outer])
+    assert not far.modes
+    assert far.unresolved_identity_orders == (0, 1)
+    for order in (0, 1):
+        with pytest.raises(ValueError, match="unresolved individual identity"):
+            far.select(order)
+
+    solver = Yee2D(far.grid, pol, guide_permittivity(far.grid, pol, far.epsilon_r))
+    with pytest.raises(ValueError, match="unresolved individual identity"):
+        GuidedSource.harmonic(
+            solver, far.epsilon_r, order=0, frequency_hz=F, start=4, stop=28
+        )
+
+    # A weaker third guide adds a lower separated mode; never renumber it
+    # after removing the unresolved upper pair.
+    three = basis(
+        np.r_[
+            outer,
+            core,
+            np.ones(128),
+            np.full(6, 1.3**2),
+            np.ones(128),
+            core,
+            outer,
+        ]
+    )
+    assert three.unresolved_identity_orders == (0, 1)
+    assert tuple(m.order for m in three.modes) == (2,)
+    assert three.select(2).relative_residual < 1e-10
+    with pytest.raises(ValueError, match="unresolved individual identity"):
+        three.select(0)
