@@ -77,7 +77,12 @@ def _permittivity(epsilon_r):
 
 def plane_wave_mode(grid: Grid2D, frequency_hz: float, transverse_k=0.0,
                     epsilon_r=1.0) -> PlaneWaveMode:
-    """Resolve a propagating, non-grazing Yee mode; reject evanescent/aliased tones."""
+    """Resolve a numerically distinct propagating Yee mode.
+
+    Reject evanescent/aliased tones and unresolved proximity to grazing
+    or axial spatial Nyquist, where the direction or port admittance
+    cannot be qualified from a rounded dispersion argument.
+    """
     epsilon = _permittivity(epsilon_r)
     velocity = C0 / math.sqrt(epsilon)
     frequency = _positive(frequency_hz, "frequency_hz")
@@ -85,14 +90,39 @@ def plane_wave_mode(grid: Grid2D, frequency_hz: float, transverse_k=0.0,
     omega = 2 * math.pi * frequency
     if not math.isfinite(omega) or omega * grid.dt >= math.pi:
         raise ValueError("frequency must lie strictly within the temporal Nyquist band")
-    s = math.sin(omega * grid.dt / 2) / (velocity * grid.dt)
+    distance = velocity * grid.dt
+    if not math.isfinite(distance) or distance <= 0:
+        raise ValueError("nonfinite or zero Yee propagation distance")
+    sine = math.sin(omega * grid.dt / 2)
+    s = sine / distance
     sy = math.sin(ky * grid.dy / 2) / grid.dy
-    argument_sq = (s * s - sy * sy) * grid.dx**2
-    if not 0 < argument_sq < 1:
-        raise ValueError("frequency/transverse_k does not resolve a positive-x propagating Yee mode")
-    kx = 2 * math.asin(math.sqrt(argument_sq)) / grid.dx
-    return PlaneWaveMode(frequency, kx, ky, 2 * math.sqrt(argument_sq) / grid.dx,
-                      2 * sy, 2 * math.sin(omega * grid.dt / 2) / grid.dt)
+    # Form the two dimensionless squared terms before subtraction. Close
+    # to grazing their cancellation can leave an uncertain sign; close to
+    # axial spatial Nyquist the rounded difference can also fall on the
+    # wrong side of unity. Scale the existing 64-epsilon roundoff guard by
+    # the terms, not by their potentially tiny difference. This is a
+    # numerical qualification guard, not a physical cutoff shift.
+    sx_dx = s * grid.dx
+    sy_dx = sy * grid.dx
+    x_sq, y_sq = sx_dx * sx_dx, sy_dx * sy_dx
+    argument_sq = x_sq - y_sq
+    margin = 64 * np.finfo(float).eps * max(1.0, x_sq, y_sq)
+    if (
+        not all(math.isfinite(a) for a in (x_sq, y_sq, argument_sq, margin))
+        or not margin < argument_sq < 1 - margin
+    ):
+        raise ValueError(
+            "frequency/transverse_k does not resolve a positive-x propagating Yee mode "
+            "(evanescent, aliased or numerically unresolved cutoff)"
+        )
+    root = math.sqrt(argument_sq)
+    kx = 2 * math.asin(root) / grid.dx
+    kx_eff = 2 * root / grid.dx
+    ky_eff = 2 * sy
+    omega_eff = 2 * sine / grid.dt
+    if not all(math.isfinite(a) for a in (kx, kx_eff, ky_eff, omega_eff)):
+        raise ValueError("nonfinite Yee propagation constants")
+    return PlaneWaveMode(frequency, kx, ky, kx_eff, ky_eff, omega_eff)
 
 
 def vacuum_mode(grid: Grid2D, frequency_hz: float, transverse_k=0.0) -> PlaneWaveMode:
