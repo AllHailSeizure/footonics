@@ -89,9 +89,12 @@ def main():
         temp.replace(args.output)
         print(
             f"{cpw=}, routing={run['routing_passed']}, steady={run['steady_passed']}, "
+            f"conservation={run['conservation_passed']}, "
             f"linearity={run['linearity']}, passed={run['passed']}, wall={run['wall_s']:.2f}s",
             flush=True,
         )
+    if not all(r["conservation_passed"] for r in report["runs"]):
+        return 1
     if not args.sweep_only and not all(r["passed"] for r in report["runs"]):
         return 1
     return 0

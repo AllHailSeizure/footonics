@@ -16,6 +16,7 @@ from footonics.wdm import (
     _qualifies,
     _sampled_passband,
     _linearity,
+    _flux_accounting,
 )
 from footonics.reference.coupled import coupled_supermode_betas
 from footonics.waveguide_ports import discrete_guide_basis
@@ -134,3 +135,176 @@ def test_physical_dual_tone_finite_device():
     left, right, bottom, top = contours[-1].T
     assert np.max(abs(right - left + top - bottom)) < 0.02
     assert np.isfinite(raw_modes).all()
+    assert all(
+        r["passed"] for r in _flux_accounting(windows, contours, raw_modes, (0, 1))
+    )
+
+
+def _manufactured_acquisition(*, fault_run=None, residual=0.0, fault_window=None):
+    """Coherent known-power fixture with selectable independent contour fault."""
+    calls = 0
+
+    def acquire(geometry, amplitudes, **kwargs):
+        nonlocal calls
+        run = calls
+        calls += 1
+        a = np.asarray(amplitudes)
+        p = abs(a) ** 2
+        nf = len(a)
+        w = np.zeros((2, 4, nf, 2), complex)
+        w[:, 0, :, 0] = a
+        drop = geometry.frequency_ratios.index(0.75)
+        for i in range(nf):
+            w[:, 2, i, int(i == drop)] = a[i]
+        contour = np.zeros((2, nf, 4))
+        # Signed x and y faces: independently balanced even with lateral flux.
+        contour[:, :, 0] = 0.9 * p
+        contour[:, :, 1] = 0.7 * p
+        contour[:, :, 2] = -0.1 * p
+        contour[:, :, 3] = 0.1 * p
+        if fault_run is None or run == fault_run:
+            # Fault on an active line, not a zero-denominator inactive tone.
+            j = np.flatnonzero(p)[0]
+            k = slice(None) if fault_window is None else fault_window
+            contour[k, j, 1] += residual * p[j]
+        modes = np.stack((p, p))[None, :, :].repeat(2, 0)
+        return w, contour, modes, np.ones((nf, 2)), 0.0, 0.0
+
+    return acquire
+
+
+def test_wdm_independent_balance_gate_and_retained_active_contours(monkeypatch):
+    from footonics import wdm
+
+    monkeypatch.setattr(wdm, "_acquire", _manufactured_acquisition())
+    result = wdm.run_wdm()
+    assert result["passed"] and result["conservation_passed"]
+    assert result["conservation_tolerance_relative_to_incident"] == 0.02
+    assert len(result["flux_accounting"]) == len(result["frequencies_hz"])
+    for name in ("dual_flux_accounting", "single_flux_accounting"):
+        assert (
+            tuple(r["frequency_index"] for r in result[name])
+            == result["design_indices"]
+        )
+        assert all(r["passed"] for r in result[name])
+        assert all(r["raw_balance_relative_to_incident"] < 1e-14 for r in result[name])
+    assert (
+        result["raw_dual_contour_windows"].shape == result["raw_contour_windows"].shape
+    )
+    for i in result["design_indices"]:
+        assert (
+            result["raw_single_contour_windows"][i].shape
+            == result["raw_contour_windows"].shape
+        )
+        assert (
+            result["raw_single_mode_flux_windows"][i].shape
+            == result["raw_mode_flux_windows"].shape
+        )
+    monkeypatch.setattr(wdm, "_acquire", _manufactured_acquisition())
+    sweep = wdm.run_wdm(singles=False)
+    assert sweep["conservation_passed"] and sweep["linearity"] is None
+    assert not sweep["passed"]  # no full dual/single qualification claimed
+
+
+@pytest.mark.parametrize("run_index", [0, 1, 2, 3])
+@pytest.mark.parametrize("residual", [0.30, -0.30])
+@pytest.mark.parametrize("window", [0, 1])
+def test_wdm_contour_fault_fails_only_independent_gate(
+    monkeypatch, run_index, residual, window
+):
+    from footonics import wdm
+
+    monkeypatch.setattr(
+        wdm,
+        "_acquire",
+        _manufactured_acquisition(
+            fault_run=run_index, residual=residual, fault_window=window
+        ),
+    )
+    result = wdm.run_wdm()
+    assert result["routing_passed"] and result["steady_passed"]
+    assert result["linearity"]["passed"]
+    assert not result["conservation_passed"] and not result["passed"]
+    report = result[
+        (
+            "flux_accounting",
+            "dual_flux_accounting",
+            "single_flux_accounting",
+            "single_flux_accounting",
+        )[run_index]
+    ]
+    row = report[1 if run_index == 3 else 0]
+    assert not row["passed"]
+    fault = row["windows"][window]
+    assert fault["raw_balance_signed_w_m"] == pytest.approx(residual)
+    assert fault["raw_balance_relative_to_incident"] == pytest.approx(abs(residual))
+    assert row["windows"][1 - window]["passed"]
+
+
+def test_wdm_uses_measured_denominator_and_rejects_nonfinite_contour():
+    w = np.zeros((2, 4, 1, 2), complex)
+    w[:, 0, 0, 0] = 0.5  # 0.25 W/m, not nominal 1 W/m
+    contours = np.tile([0.20, 0.208, -0.02, -0.02], (2, 1, 1))
+    mode = np.zeros((2, 2, 1))
+    r = _flux_accounting(w, contours, mode, (0,))[0]
+    assert r["raw_balance_relative_to_incident"] == pytest.approx(0.032)
+    assert not r["passed"]  # 0.008 W/m would pass if divided by nominal 1
+    contours[:, 0, 1] = 0.204
+    assert _flux_accounting(w, contours, mode, (0,))[0]["passed"]
+    contours[0, 0, 1] = np.nan
+    assert not _flux_accounting(w, contours, mode, (0,))[0]["passed"]
+    contours[0, 0, 1] = np.inf
+    assert not _flux_accounting(w, contours, mode, (0,))[0]["passed"]
+    contours[0, 0, 1] = 0.204
+    w[0, 0, 0, 0] = 0.0
+    assert not _flux_accounting(w, contours, mode, (0,))[0]["passed"]
+
+
+def test_wdm_rejects_coherent_linear_gain_control(monkeypatch):
+    from footonics import wdm
+
+    def acquire(geometry, amplitudes, **kwargs):
+        a = np.asarray(amplitudes)
+        p = abs(a) ** 2
+        w = np.zeros((2, 4, len(a), 2), complex)
+        w[:, 0, :, 0] = a
+        for i in range(len(a)):
+            w[:, 2, i, int(geometry.frequency_ratios[i] == 0.75)] = np.sqrt(1.3) * a[i]
+        contour = np.zeros((2, len(a), 4))
+        contour[:, :, 0] = p
+        contour[:, :, 1] = 1.3 * p
+        modes = np.stack((p, 1.3 * p))[None, :, :].repeat(2, 0)
+        return w, contour, modes, np.ones((len(a), 2)), 0.0, 0.0
+
+    monkeypatch.setattr(wdm, "_acquire", acquire)
+    result = wdm.run_wdm()
+    assert result["routing_passed"] and result["steady_passed"]
+    assert result["linearity"]["passed"]
+    assert max(
+        r["raw_balance_relative_to_incident"] for r in result["flux_accounting"]
+    ) == pytest.approx(0.3)
+    assert not result["conservation_passed"] and not result["passed"]
+    sweep = wdm.run_wdm(singles=False)
+    assert not sweep["conservation_passed"] and not sweep["passed"]
+
+
+@pytest.mark.parametrize("sweep_only", [False, True])
+def test_verify_wdm_cli_fails_conservation(monkeypatch, tmp_path, sweep_only):
+    import json
+    import sys
+    from footonics import wdm
+    from scripts import verify_wdm
+
+    monkeypatch.setattr(wdm, "_acquire", _manufactured_acquisition(residual=0.30))
+    monkeypatch.setattr(wdm, "continuum_design", lambda *args, **kwargs: {})
+    output = tmp_path / "report.json"
+    argv = ["verify_wdm", "--output", str(output)]
+    if sweep_only:
+        argv.append("--sweep-only")
+    monkeypatch.setattr(sys, "argv", argv)
+    assert verify_wdm.main() == 1
+    report = json.loads(output.read_text(encoding="utf-8"))["runs"][0]
+    assert not report["passed"] and not report["conservation_passed"]
+    assert report["flux_accounting"][0][
+        "raw_balance_relative_to_incident"
+    ] == pytest.approx(0.30)
