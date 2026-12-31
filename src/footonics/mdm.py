@@ -112,6 +112,92 @@ class MdmConfig:
         return g, er, cells, params
 
 
+# Reuse the existing straight-guide complex and energy error limits on
+# each calibrated tone; qualify every scheduled line, never a selected band.
+_STRAIGHT_LINE_POWER_FLOOR_W_M = 1e-8
+_STRAIGHT_COMPLEX_RELATIVE_LIMIT = 0.02
+_STRAIGHT_POWER_RELATIVE_LIMIT = 0.02
+
+
+@dataclass(frozen=True)
+class StraightSpectralFidelity:
+    """Worst errors over all scheduled tones, modes and receiving planes."""
+
+    min_input_line_power_w_m: float
+    max_launch_complex_relative_error: float
+    max_launch_power_relative_error: float
+    max_propagation_complex_relative_error: float
+    max_propagation_power_relative_error: float
+
+    @property
+    def passed(self):
+        complex_errors = (
+            self.max_launch_complex_relative_error,
+            self.max_propagation_complex_relative_error,
+        )
+        power_errors = (
+            self.max_launch_power_relative_error,
+            self.max_propagation_power_relative_error,
+        )
+        return bool(
+            math.isfinite(self.min_input_line_power_w_m)
+            and self.min_input_line_power_w_m >= _STRAIGHT_LINE_POWER_FLOOR_W_M
+            and all(
+                0 <= e <= _STRAIGHT_COMPLEX_RELATIVE_LIMIT for e in complex_errors
+            )
+            and all(0 <= e <= _STRAIGHT_POWER_RELATIVE_LIMIT for e in power_errors)
+        )
+
+
+def _straight_spectral_fidelity(scheduled_input, betas, planes_m, measured):
+    """Validate a calibrated desired-mode observation against straight Yee propagation.
+
+    The launch control compares the actual input coefficients to the scheduled
+    input-plane coefficients. Propagation uses the actual measured input and
+    the exact discrete beta of each tone, not nominal total power or a fitted
+    gain. No tone may be dropped (including a vanishing measured output).
+    """
+    scheduled_input = np.asarray(scheduled_input, complex)
+    betas = np.asarray(betas, float)
+    planes_m = np.asarray(planes_m, float)
+    measured = np.asarray(measured, complex)
+    if (
+        scheduled_input.ndim != 2
+        or not all(scheduled_input.shape)
+        or betas.shape != scheduled_input.shape
+        or planes_m.ndim != 1
+        or len(planes_m) < 2
+        or measured.shape != (len(planes_m), *scheduled_input.shape)
+        or not all(
+            np.isfinite(v).all()
+            for v in (scheduled_input, betas, planes_m, measured)
+        )
+        or np.any(np.diff(planes_m) <= 0)
+    ):
+        raise ValueError("inconsistent or nonfinite straight spectral measurements")
+    input_power = abs(measured[0]) ** 2
+    scheduled_power = abs(scheduled_input) ** 2
+    if (
+        not np.isfinite(input_power).all()
+        or not np.isfinite(scheduled_power).all()
+        or np.any(input_power < _STRAIGHT_LINE_POWER_FLOOR_W_M)
+        or np.any(scheduled_power < _STRAIGHT_LINE_POWER_FLOOR_W_M)
+    ):
+        raise ValueError("every straight input tone must exceed the measured floor")
+    expected = measured[0][None, :, :] * np.exp(
+        1j * (planes_m[:, None, None] - planes_m[0]) * betas[None, :, :]
+    )
+    error = (
+        float(np.max(abs(measured[0] - scheduled_input) / abs(scheduled_input))),
+        float(np.max(abs(input_power / scheduled_power - 1))),
+        float(np.max(abs(measured - expected) / abs(measured[0])[None, :, :])),
+        float(np.max(abs(abs(measured) ** 2 / input_power[None, :, :] - 1))),
+    )
+    if not all(math.isfinite(e) for e in error):
+        raise ValueError("nonfinite straight spectral fidelity")
+    return StraightSpectralFidelity(float(np.min(input_power)), *error)
+
+
 @dataclass(frozen=True)
 class StraightMdm:
     frequencies_hz: np.ndarray
@@ -132,6 +218,12 @@ class StraightMdm:
     superposition_error: float
     beat_probe_error: float
     backward_fraction: float
+    independent_spectral_fidelity: StraightSpectralFidelity
+    simultaneous_spectral_fidelity: StraightSpectralFidelity
+    phase_fit_usable_count: np.ndarray
+    phase_distortion: np.ndarray
+    phase_launch_usable_power_fraction: np.ndarray
+    phase_received_usable_power_fraction: np.ndarray
 
     @property
     def differential_delay_s(self):
@@ -151,6 +243,9 @@ class StraightMdm:
             and self.beat_probe_error <= 0.02
             and abs(self.beat_length_m / self.continuum_beat_length_m - 1) <= 0.05
             and np.max(abs(self.group_delay_s / self.continuum_delay_s - 1)) <= 0.05
+            and self.independent_spectral_fidelity.passed
+            and self.simultaneous_spectral_fidelity.passed
+            and np.all(self.phase_fit_usable_count == len(self.frequencies_hz))
         )
 
 
@@ -262,6 +357,49 @@ def straight_mdm(config: MdmConfig) -> StraightMdm:
     singles = [run((j,)) for j in (0, 1)]
     independent = np.stack([v[0] for v in singles])
     independent_back = np.stack([v[1] for v in singles])
+    expected = a[None, :, :] * np.exp(
+        1j * (xp[:, None, None] - 2) * g.dx * betas[None, :, :]
+    )
+    # Electric beating at one off-axis probe, compare actual physical DFT
+    # against independent modal profile + phase reconstruction.
+    profile = np.array(
+        [bases[center].select(j).electric[y_index] * gauge[j, center] for j in (0, 1)]
+    )
+    ref_probe = expected[:, :, center] @ profile
+    return _reduce_straight_measurements(
+        spectral_grid,
+        a,
+        xp * g.dx,
+        expected[0],
+        betas,
+        refs,
+        sim,
+        independent,
+        back,
+        independent_back,
+        probe,
+        ref_probe,
+    )
+
+
+def _reduce_straight_measurements(
+    spectral_grid,
+    a,
+    planes_m,
+    scheduled_input,
+    betas,
+    refs,
+    sim,
+    independent,
+    back,
+    independent_back,
+    probe,
+    ref_probe,
+):
+    """Reduce measured spectra and probe data; keep each qualification explicit."""
+    freqs = spectral_grid.frequencies_hz
+    f0 = spectral_grid.carrier_hz
+    center = len(freqs) // 2
     # Explicit independent launch crosstalk (unwanted/desired), never
     # subtract the two intentionally present channels from one another.
     unwanted = max(
@@ -271,8 +409,14 @@ def straight_mdm(config: MdmConfig) -> StraightMdm:
         )
         for j in (0, 1)
     )
-    expected = a[None, :, :] * np.exp(
-        1j * (xp[:, None, None] - 2) * g.dx * betas[None, :, :]
+    # Only each independently launched control's own mode is compared
+    # here; unwanted cross modes retain their separate leakage metric.
+    desired_independent = np.stack([independent[j, :, j] for j in (0, 1)], axis=1)
+    independent_fidelity = _straight_spectral_fidelity(
+        scheduled_input, betas, planes_m, desired_independent
+    )
+    simultaneous_fidelity = _straight_spectral_fidelity(
+        scheduled_input, betas, planes_m, sim
     )
     energy_error = np.max(
         abs(np.sum(abs(sim) ** 2, axis=-1) / np.sum(abs(a) ** 2, axis=-1) - 1)
@@ -285,35 +429,31 @@ def straight_mdm(config: MdmConfig) -> StraightMdm:
         np.sum(abs(back) ** 2, axis=-1) / np.sum(abs(sim) ** 2, axis=-1)
     )
     # Differential delay measured from the actual output/input phase slopes.
-    delays = np.array(
-        [
-            compare_waveforms(spectral_grid, sim[0, j], sim[-1, j], floor_w_m=1e-8)[
-                "delay_s"
-            ]
-            for j in (0, 1)
-        ]
-    )
+    phase_fits = [
+        compare_waveforms(
+            spectral_grid,
+            sim[0, j],
+            sim[-1, j],
+            floor_w_m=_STRAIGHT_LINE_POWER_FLOOR_W_M,
+        )
+        for j in (0, 1)
+    ]
+    delays = np.array([p["delay_s"] for p in phase_fits])
     # Independent semi-infinite slab roots on the same measured band, not
     # the numerical eigenvalues used in source or overlap.
-    xdist = (xp[-1] - xp[0]) * g.dx
+    xdist = planes_m[-1] - planes_m[0]
     ref_delay = np.array(
         [np.polyfit(freqs - f0, xdist * refs[j], 1)[0] / (2 * np.pi) for j in (0, 1)]
     )
     phases = np.unwrap(np.angle(sim[:, 0, center] / sim[:, 1, center]))
-    beta_delta = np.polyfit(xp * g.dx, phases, 1)[0]
+    beta_delta = np.polyfit(planes_m, phases, 1)[0]
     beat = 2 * np.pi / abs(beta_delta)
     ref_beat = 2 * np.pi / abs(refs[0, center] - refs[1, center])
-    # Electric beating at one off-axis probe, compare actual physical DFT
-    # against independent modal profile + phase reconstruction.
-    profile = np.array(
-        [bases[center].select(j).electric[y_index] * gauge[j, center] for j in (0, 1)]
-    )
-    ref_probe = expected[:, :, center] @ profile
     probe_error = np.linalg.norm(probe - ref_probe) / np.linalg.norm(ref_probe)
     return StraightMdm(
         freqs,
         a,
-        xp * g.dx,
+        planes_m,
         sim,
         independent,
         back,
@@ -329,6 +469,12 @@ def straight_mdm(config: MdmConfig) -> StraightMdm:
         float(superposition),
         float(probe_error),
         float(back_ratio),
+        independent_fidelity,
+        simultaneous_fidelity,
+        np.array([len(p["usable_bins"]) for p in phase_fits]),
+        np.array([p["normalized_distortion"] for p in phase_fits]),
+        np.array([p["launch_usable_power_fraction"] for p in phase_fits]),
+        np.array([p["received_usable_power_fraction"] for p in phase_fits]),
     )
 
 
@@ -541,8 +687,8 @@ def _jsonable(value):
 def mdm_report(config: MdmConfig, *, straight_only=False):
     """JSON-safe experiment report with inspectable raw complex coordinates.
 
-    Report source and output mean line power (W/m), and energy per coherent
-    recurrence. Insertion loss and crosstalk use the common receiver power
+    Report scheduled and independently measured input powers, output mean
+    line power (W/m), and energy per coherent recurrence. Insertion loss and crosstalk use the common receiver power
     definitions. Crosstalk is measured with independent single-mode control,
     not interpreted as the other intentionally launched signal.
     """
@@ -569,7 +715,10 @@ def mdm_report(config: MdmConfig, *, straight_only=False):
     grid, er = config.straight_geometry()
     spectral = SpectralGrid(x.frequencies_hz)
     desired = np.sum(abs(x.measured_simultaneous[-1]) ** 2, axis=-1)
-    launch = np.sum(abs(x.source_coefficients) ** 2, axis=-1)
+    scheduled_launch = np.sum(abs(x.source_coefficients) ** 2, axis=-1)
+    launch = np.array(
+        [np.sum(abs(x.measured_independent[j, 0, j]) ** 2) for j in (0, 1)]
+    )
     channels = []
     for j in (0, 1):
         # The cross-mode energy uses exactly the same single-mode launch
@@ -580,6 +729,7 @@ def mdm_report(config: MdmConfig, *, straight_only=False):
             {
                 "mode_order": j,
                 "launch_mean_power_w_m": float(launch[j]),
+                "scheduled_launch_mean_power_w_m": float(scheduled_launch[j]),
                 "received_simultaneous_mean_power_w_m": float(desired[j]),
                 "received_independent_mean_power_w_m": want,
                 "received_unwanted_mean_power_w_m": unwanted,
@@ -642,7 +792,14 @@ def mdm_report(config: MdmConfig, *, straight_only=False):
                 "beat_probe_relative_error": 0.02,
                 "beat_length_relative_error": 0.05,
                 "per_mode_delay_relative_error": 0.05,
+                "per_line_input_power_floor_w_m": _STRAIGHT_LINE_POWER_FLOOR_W_M,
+                "per_line_complex_relative_error": _STRAIGHT_COMPLEX_RELATIVE_LIMIT,
+                "per_line_power_relative_error": _STRAIGHT_POWER_RELATIVE_LIMIT,
+                "phase_fit_required_usable_count": len(x.frequencies_hz),
             },
+            "independent_spectral_fidelity_passed": x.independent_spectral_fidelity.passed,
+            "simultaneous_spectral_fidelity_passed": x.simultaneous_spectral_fidelity.passed,
+            "phase_distortion_note": "Reported shape distortion relative to a single linear delay; physical dispersion is retained, not an additional rigid-delay gate.",
             "differential_delay_warning": "A difference of two similar transit times is more sensitive than each transit time separately; report its actual refinement error rather than implying it meets the individual delay gate.",
         },
         "scope": "Two guided scalar-polarization modes, nondispersive lossless dielectric; not full-vector 3D or PDM.",
