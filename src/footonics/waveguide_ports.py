@@ -18,7 +18,7 @@ import numpy as np
 
 from .fdtd import C0, EPSILON0, MU0, Grid2D, Yee2D
 from .fdtd.yee import CFL_SAFETY_FACTOR
-from .waveguide import _profile, _cladding_cells
+from .waveguide import _profile, _cladding_cells, _unresolved_identity_indices
 from .sources import _finite, _positive, _index, _OFFSETS
 
 
@@ -67,11 +67,14 @@ class DiscreteGuideMode:
 
 @dataclass(frozen=True)
 class DiscreteGuideBasis:
+    """Individually usable modes and order IDs with unresolved identity."""
+
     grid: Grid2D
     polarization: str
     epsilon_r: np.ndarray
     frequency_hz: float
     modes: tuple[DiscreteGuideMode, ...]
+    unresolved_identity_orders: tuple[int, ...] = ()
 
     def select(self, order):
         if isinstance(order, (bool, np.bool_)) or not isinstance(
@@ -81,6 +84,8 @@ class DiscreteGuideBasis:
         for m in self.modes:
             if m.order == order:
                 return m
+        if order in self.unresolved_identity_orders:
+            raise ValueError(f"mode order {order} has unresolved individual identity")
         raise ValueError(f"mode order {order} is not a qualified guided Yee mode")
 
 
@@ -89,7 +94,10 @@ def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
 
     Rejects asymmetric periodic seam, below-light-line and aliased beta, and
     candidate modes with <5 discrete e-foldings in either edge cladding or
-    relative eigensystem residual >1e-10. No outgoing radiation basis.
+    relative eigensystem residual >1e-10. Adjacent candidates whose numerical
+    eigenvalue uncertainty intervals overlap are not individually selectable;
+    their original order numbers remain in unresolved_identity_orders. This
+    does not assert absence of physical bound states. No outgoing radiation basis.
     """
     er = _profile(epsilon_r)
     if grid.boundary != "periodic" or er.size != grid.ny or er[0] != er[-1]:
@@ -120,12 +128,18 @@ def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
     sym = scale[:, None] * a * scale[None, :]
     if not np.isfinite(sym).all():
         raise ValueError("nonfinite Yee eigenproblem")
-    vals, vecs = np.linalg.eigh(0.5 * sym + 0.5 * sym.T)
+    sym = 0.5 * sym + 0.5 * sym.T
+    vals, vecs = np.linalg.eigh(sym)
+    if not np.isfinite(vals).all():
+        raise ValueError("Yee eigenproblem returned nonfinite eigenvalues")
     lower = q0 * q0 * er[0]
     upper = q0 * q0 * max(er)
     margin = 64 * np.finfo(float).eps * max(1.0, upper)
     left, right = _cladding_cells(er)
     modes = []
+    unresolved_orders = []
+    candidates = (lower + margin < vals) & (vals <= upper + margin)
+    unresolved_identity = _unresolved_identity_indices(sym, vals, vecs, candidates)
     order = 0
     if left < n:
         for i in range(n - 1, -1, -1):
@@ -155,6 +169,9 @@ def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
                 )
             )
             if not math.isfinite(res) or res > 1e-10:
+                continue
+            if i in unresolved_identity:
+                unresolved_orders.append(this_order)
                 continue
             if polarization == "TM_z":
                 fields = {
@@ -188,7 +205,9 @@ def discrete_guide_basis(grid, polarization, epsilon_r, frequency_hz):
                     fields,
                 )
             )
-    return DiscreteGuideBasis(grid, polarization, _freeze(er), f, tuple(modes))
+    return DiscreteGuideBasis(
+        grid, polarization, _freeze(er), f, tuple(modes), tuple(unresolved_orders)
+    )
 
 
 def guided_phase_gauge(bases, order):
