@@ -89,6 +89,37 @@ def transverse_operators(epsilon_r, dy_m: float, frequency_hz: float,
     return a, b
 
 
+def _unresolved_identity_indices(sym, values, vectors, candidates):
+    """Identify adjacent candidate eigenpairs with overlapping error intervals.
+
+    The norm of the residual of a unit vector for a real symmetric matrix
+    bounds its distance to the spectrum, not the accuracy of an individual
+    eigenvector. Add a conservative 64-epsilon operator-scale allowance
+    (as for the light-line gate) to cover roundoff in the transformed
+    operator and residual calculation. This is a numerical qualification
+    guard, not a theorem certifying separate eigenvector identities, and
+    not a spatial discretization error bound.
+    """
+    indices = np.flatnonzero(candidates)
+    if len(indices) < 2:
+        return set()
+    scale = 64 * np.finfo(float).eps * max(1.0, np.linalg.norm(sym, np.inf))
+    vec = vectors[:, indices]
+    lam = values[indices]
+    radii = (
+        np.linalg.norm(sym @ vec - vec * lam, axis=0)
+        / np.linalg.norm(vec, axis=0)
+        + scale
+    )
+    if not np.isfinite(radii).all():
+        raise ValueError("nonfinite mode identity uncertainty")
+    overlaps = np.diff(lam) <= radii[:-1] + radii[1:]
+    unresolved = set()
+    for left, right in zip(indices[:-1][overlaps], indices[1:][overlaps]):
+        unresolved.update((int(left), int(right)))
+    return unresolved
+
+
 def _cladding_cells(er):
     left = next((i for i, v in enumerate(er) if v != er[0]), er.size)
     right = next((i for i, v in enumerate(er[::-1]) if v != er[-1]), er.size)
@@ -137,7 +168,9 @@ def solve_modes(epsilon_r, dy_m: float, frequency_hz: float,
     uniform edge cladding spans at least min_cladding_decay amplitude
     e-folding lengths, a conservative finite-box truncation heuristic.
     Near-cutoff candidates with inadequate cladding are returned separately;
-    radiation-box eigenpairs are never returned as bound modes.
+    radiation-box eigenpairs are never returned as bound modes. Candidates
+    with overlapping numerical eigenvalue uncertainty intervals have
+    unresolved individual identity (not a claim of no physical bound mode).
     A unit-power mode has sqrt(W/m)-compatible excitation amplitude.
     """
     er = _profile(epsilon_r)
@@ -166,6 +199,8 @@ def solve_modes(epsilon_r, dy_m: float, frequency_hz: float,
         return ModeSolution((), ())
     # Roundoff-sized margin rejects numerical box eigenvalues at the light line.
     margin = 64*np.finfo(float).eps*max(1.0, abs(upper))
+    candidates = (lower + margin < lam) & (lam <= upper + margin)
+    unresolved_identity = _unresolved_identity_indices(sym, lam, w, candidates)
     yv = _freeze(np.arange(er.size+1, dtype=float)*dy)
     yc = _freeze((np.arange(er.size, dtype=float)+0.5)*dy)
     if not np.isfinite(yv).all():
@@ -198,6 +233,8 @@ def solve_modes(epsilon_r, dy_m: float, frequency_hz: float,
             qualification = "unresolved_residual"
         elif min(decay) < min_decay:
             qualification = "unresolved_cladding"
+        elif idx in unresolved_identity:
+            qualification = "unresolved_identity"
         else:
             qualification = "guided"
         # Integrate the physical phasor flux before normalizing. For Ez nodes
