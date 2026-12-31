@@ -6,15 +6,31 @@ import math
 import numpy as np
 import pytest
 
-from footonics.tdm import TDMConfig, json_ready, run_tdm
+from footonics.fdtd import C0
+from footonics.receiver import SpectralGrid
+from footonics.reference.slab import slab_modes
+from footonics.tdm import (
+    TDMConfig,
+    _acceptance,
+    _case,
+    _continuum_reference,
+    _moments,
+    _raw_flux_stats,
+    _slot_delay,
+    json_ready,
+    run_tdm,
+)
 
 
-@pytest.fixture(scope="module")
-def physical(tmp_path_factory):
+@pytest.fixture(scope="module", params=["TM_z", "TE_z"])
+def physical(tmp_path_factory, request):
     # Exercise the default public JSON-safe report, then recover numerical
     # arrays for independent calculations below.
     path = tmp_path_factory.mktemp("tdm-report") / "report.json"
-    path.write_text(json.dumps(run_tdm(), allow_nan=False), encoding="utf-8")
+    path.write_text(
+        json.dumps(run_tdm(TDMConfig(polarization=request.param)), allow_nan=False),
+        encoding="utf-8",
+    )
     report = json.loads(path.read_text(encoding="utf-8"))
 
     def decode(value):
@@ -34,6 +50,14 @@ def physical(tmp_path_factory):
 def test_separated_and_reduced_guard(physical):
     a = physical["acceptance"]
     assert a["passed"], a
+    assert a["gates"]["isolated_energy_conservation"]
+    isolated_errors = [
+        abs(d["energy_output_input_ratio"] - 1)
+        for case in physical["cases"].values()
+        for d in case["isolated_delay"]
+    ]
+    assert a["max_isolated_energy_relative_error"] == max(isolated_errors)
+    assert max(isolated_errors) <= 0.02
     separated = physical["cases"]["separated"]
     compressed = physical["cases"]["compressed"]
     np.testing.assert_allclose(
@@ -167,3 +191,112 @@ def test_nonfinite_report_not_serialized():
         json_ready({"bad": np.array([np.inf])})
     with pytest.raises(ValueError, match="nonfinite"):
         json_ready(float("nan"))
+
+
+@pytest.mark.parametrize("polarization", ["TM_z", "TE_z"])
+def test_isolated_compressed_energy_loss_fails_acceptance(polarization):
+    """Manufactured calibrated spectra, not a claim of physical solver loss."""
+    wavelength = 1.55e-6
+    f = C0 / wavelength
+    grid = SpectralGrid(f * (1 + np.arange(-15, 16) / 96))
+    weights = np.exp(-0.5 * ((grid.frequencies_hz - f) / (0.025 * f)) ** 2)
+    weights /= weights.sum()
+    width = 0.375 * wavelength
+
+    def continuum_beta(freq):
+        return slab_modes(1.0, 1.5, 1.0, width, freq, polarization)[0].beta_rad_m
+
+    beta = np.array([continuum_beta(fi) for fi in grid.frequencies_hz])
+    distance = wavelength * np.array([1.0, 5.0])
+    df = f * 1e-4
+    gate_delay = distance * (
+        continuum_beta(f + df) - continuum_beta(f - df)
+    ) / (4 * np.pi * df)
+
+    def coeff(center, amplitude):
+        return amplitude * weights * np.exp(2j * np.pi * grid.frequencies_hz * center / f)
+
+    def port(amplitudes):
+        t, envelope = grid.envelope(amplitudes, 3072)
+        power = abs(envelope) ** 2
+        dt = grid.period_s / len(t)
+        # Ideal synthetic directional measurement and calibrated raw flux.
+        return {
+            "envelope_times_s": t,
+            "envelope_power_w_m": power,
+            "modal_coefficients_sqrt_w_m": amplitudes,
+            "moments": _moments(t, power, dt),
+            "raw_moments": _raw_flux_stats(t, power, dt),
+            "period_energy_j_m": float(np.sum(abs(amplitudes) ** 2) * grid.period_s),
+            "raw_vs_modal_relative_error": 0.0,
+            "window_leakage_bound": 0.0,
+            "other_guided_energy_j_m": 0.0,
+            "backward_mode_energy_j_m": 0.0,
+        }
+
+    def run(a, output_gain=1.0):
+        return [
+            port(a * np.exp(1j * beta * d) * (1 if j == 0 else output_gain))
+            for j, d in enumerate(distance)
+        ]
+
+    def reference(a):
+        return [_continuum_reference(grid, a, beta, d) for d in distance]
+
+    a = coeff(24, 1)
+    run_a = run(a)
+    ref_a = reference(a)
+
+    def cases_and_measurements(compressed_b_gain):
+        cases = {}
+        measurements = {"a": run_a}
+        for name, separation in (("separated", 32), ("compressed", 12)):
+            b = coeff(24 + separation, 0.75 * np.exp(0.6j))
+            run_b = run(b, compressed_b_gain if name == "compressed" else 1.0)
+            combined = [
+                port(
+                    pa["modal_coefficients_sqrt_w_m"] + pb["modal_coefficients_sqrt_w_m"]
+                )
+                for pa, pb in zip(run_a, run_b)
+            ]
+            cases[name] = _case(
+                separation,
+                [run_a, run_b, combined],
+                [ref_a, reference(b)],
+                grid,
+                [a, b],
+                gate_delay,
+            )
+            measurements[name + "_b"] = run_b
+            measurements[name + "_combined"] = combined
+        return cases, measurements
+
+    clean_cases, clean_measurements = cases_and_measurements(1.0)
+    clean = _acceptance(clean_cases, clean_measurements)
+    assert clean["passed"], clean
+    assert clean["max_isolated_energy_relative_error"] < 1e-12
+    # Overlap physically gives nonunity combined gate ratios, even when lossless.
+    assert np.max(abs(clean_cases["compressed"]["output_slot_energy_ratio"] - 1)) > 0.02
+
+    fault_cases, fault_measurements = cases_and_measurements(0.5)
+    fault = _acceptance(fault_cases, fault_measurements)
+    assert not fault["passed"]
+    assert fault["max_isolated_energy_relative_error"] == pytest.approx(0.75)
+    assert not fault["gates"]["isolated_energy_conservation"]
+    assert all(
+        passed
+        for name, passed in fault["gates"].items()
+        if name != "isolated_energy_conservation"
+    )
+    assert fault_cases["compressed"]["isolated_delay"][1][
+        "energy_output_input_ratio"
+    ] == pytest.approx(0.25)
+
+    for port_index in (0, 1):
+        for invalid in (0.0, -1.0, float("nan"), float("inf")):
+            broken = [dict(p) for p in run_a]
+            broken[port_index]["period_energy_j_m"] = invalid
+            with pytest.raises(
+                ValueError, match="positive finite isolated modal energies"
+            ):
+                _slot_delay(broken, ref_a, grid)
