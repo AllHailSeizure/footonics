@@ -195,6 +195,7 @@ def straight_lab(config=LabConfig()):
             incident_floor_w_m=1e-5,
             reference_band_peak_w_m=peak,
             relative_floor=1e-6,
+            measurement="pulse",
         )
         for q, z in zip(refs, outs)
     ]

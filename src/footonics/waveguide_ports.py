@@ -9,7 +9,7 @@ PEC reference in waveguide.py and does not model a leaky/radiative port.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from collections.abc import Mapping
 from types import MappingProxyType
@@ -450,6 +450,49 @@ class GuidedSource:
         }
 
 
+# A rectangular-window real-tone coefficient admits a conjugate image of
+# this relative magnitude. Match the receiver's default leakage budget;
+# at the bound the pure-CW power ratio error is at most 0.401% (see below).
+CW_MAX_CONJUGATE_LEAKAGE = 1e-3
+
+
+@dataclass(frozen=True)
+class GuidedObservationWindow:
+    """Actual contiguous Yee samples, at a common E/H time reference."""
+
+    start_step: int
+    sample_count: int
+    dt_s: float
+
+    def __post_init__(self):
+        if (
+            isinstance(self.start_step, (bool, np.bool_))
+            or not isinstance(self.start_step, (int, np.integer))
+            or self.start_step < 0
+            or isinstance(self.sample_count, (bool, np.bool_))
+            or not isinstance(self.sample_count, (int, np.integer))
+            or self.sample_count < 2
+            or not math.isfinite(self.dt_s)
+            or self.dt_s <= 0
+        ):
+            raise ValueError("invalid guided observation window")
+
+    def conjugate_leakage(self, frequency_hz):
+        """Magnitude of the normalized rectangular response at twice f.
+
+        |sin(pi*N*x)/(N*sin(pi*x))|, x = 2*f*dt, independent of
+        the initial phase. This measures image leakage for a pure real CW
+        signal, not leakage from other tones or a pulse's finite duration.
+        """
+        x = 2 * frequency_hz * self.dt_s
+        if not 0 < x < 1:
+            raise ValueError("CW tone must be strictly between DC and Nyquist")
+        # Reduce near Nyquist to avoid dividing two nearly vanishing sinc
+        # values. The magnitude is periodic in x and even for integer N.
+        x = min(x, 1 - x)
+        return float(abs(np.sinc(self.sample_count * x) / np.sinc(x)))
+
+
 @dataclass(frozen=True)
 class GuidedSpectrum:
     frequency_hz: float
@@ -460,6 +503,8 @@ class GuidedSpectrum:
     backward_power_w_m: np.ndarray
     raw_signed_power_w_m: float
     unassigned_raw_signed_power_w_m: float
+    # None means externally supplied phasors, not recorded time samples.
+    window: GuidedObservationWindow | None = None
 
 
 def decompose_guided(basis, electric, magnetic):
@@ -468,6 +513,7 @@ def decompose_guided(basis, electric, magnetic):
     Projection for unit-power modes: e=dy/2 <H_m,E>, h=dy/2 <E_m,H>/c_m
     where c_m=cos(beta dx/2)cos(omega dt/2). Then (e±h)/2 is directional
     amplitude. Net raw residual is not a separate radiative power measurement.
+    Inputs are already-formed phasors; no time-window qualification is implied.
     """
     e = np.asarray(electric, dtype=complex)
     h = np.asarray(magnetic, dtype=complex)
@@ -519,6 +565,9 @@ class CalibratedModalTransfer:
     usable: bool
     amplitude: complex
     power_ratio: float
+    cw_conjugate_leakage: float | None = None
+    cw_relative_power_error_bound: float | None = None
+    measurement: str = "cw"
 
 
 def calibrated_modal_transfer(
@@ -529,13 +578,30 @@ def calibrated_modal_transfer(
     incident_floor_w_m=1e-18,
     reference_band_peak_w_m=None,
     relative_floor=1e-6,
+    measurement="cw",
 ):
     """Reference-normalized forward coefficient with explicit incident floor.
 
     Reference/observed must be at the same frequency, same physical mode
-    order and identical observation windows. A band reference peak can be
-    passed to enforce a relative floor across an independently measured band.
-    Coefficient includes local plane-to-plane phase, not de-embedded phase.
+    order and identical recorded observation windows (start step, sample
+    count and step size). A band reference peak can be passed to enforce a
+    relative floor across an independently measured band. Coefficient
+    includes local plane-to-plane phase, not de-embedded phase.
+
+    Default measurement="cw" rejects raw rectangular-window spectra whose
+    conjugate-image leakage exceeds CW_MAX_CONJUGATE_LEAKAGE. The returned
+    bound covers relative power-ratio error due solely to that image for
+    stationary single-frequency fields and the real guided-port projection.
+    It does not bound transients, other tones, or numerical solver error.
+    CW measurements must carry recorded window provenance. For already-formed
+    direct phasors from decompose_guided, explicitly use measurement="phasor";
+    this compares the phasors algebraically without a measurement qualification
+    or an error estimate.
+
+    For finite pulses explicitly use measurement="pulse": the unmodified
+    Fourier coefficients require matched windows, but CW leakage is not
+    their error measure. Pulse completion and band validity are the caller's
+    responsibility.
     """
     if reference.frequency_hz != observed.frequency_hz:
         raise ValueError("modal reference frequency mismatch")
@@ -545,6 +611,17 @@ def calibrated_modal_transfer(
     relative = _finite(relative_floor, "relative_floor")
     if not 0 <= relative <= 1:
         raise ValueError("relative_floor must lie in [0,1]")
+    if measurement not in ("cw", "pulse", "phasor"):
+        raise ValueError("measurement must be cw, pulse or phasor")
+    if reference.window != observed.window:
+        raise ValueError("modal observation window mismatch")
+    window = reference.window
+    if measurement in ("cw", "pulse") and window is None:
+        raise ValueError(
+            f"{measurement} measurement requires recorded observation windows"
+        )
+    if measurement == "phasor" and window is not None:
+        raise ValueError("phasor comparison requires externally supplied phasors")
     ri = reference.mode_orders.index(order)
     oi = observed.mode_orders.index(order)
     incident = float(reference.forward_power_w_m[ri])
@@ -553,12 +630,34 @@ def calibrated_modal_transfer(
         if reference_band_peak_w_m is None
         else _positive(reference_band_peak_w_m, "reference_band_peak_w_m")
     )
-    if incident < max(floor, relative * peak):
+    leakage = None
+    power_bound = None
+
+    def unusable():
         return CalibratedModalTransfer(
-            False, complex(float("nan"), float("nan")), float("nan")
+            False,
+            complex(float("nan"), float("nan")),
+            float("nan"),
+            leakage,
+            power_bound,
+            measurement,
         )
+
+    if measurement == "cw" and window is not None:
+        leakage = window.conjugate_leakage(reference.frequency_hz)
+        if leakage > CW_MAX_CONJUGATE_LEAKAGE:
+            return unusable()
+        # For a pure tone the measured coefficient is A + image*A*,
+        # hence each plane has magnitude within (1 +/- leakage)*|A|.
+        # A ratio can combine the two worst cases, not cancel them.
+        power_bound = 4 * leakage / (1 - leakage) ** 2
+
+    if incident < max(floor, relative * peak):
+        return unusable()
     ratio = complex(observed.forward[oi] / reference.forward[ri])
-    return CalibratedModalTransfer(True, ratio, abs(ratio) ** 2)
+    return CalibratedModalTransfer(
+        True, ratio, abs(ratio) ** 2, leakage, power_bound, measurement
+    )
 
 
 class GuidedMonitor:
@@ -619,7 +718,11 @@ class GuidedMonitor:
         return self.grid.dy * np.sum(np.asarray(self._e) * np.asarray(self._h), axis=1)
 
     def spectrum(self, basis=None):
-        """Identical rectangular windows for comparisons; local x phase retained."""
+        """Raw rectangular-window Fourier coefficients, with local x phase.
+
+        Window provenance enables CW qualification by calibrated_modal_transfer.
+        The raw spectrum itself does not assert stationary CW or pulse completion.
+        """
         basis = self.basis if basis is None else basis
         if (
             basis.grid != self.grid
@@ -631,7 +734,10 @@ class GuidedMonitor:
             raise ValueError("at least two contiguous samples required")
         t = np.asarray(self._steps) * self.grid.dt
         w = 2 / len(t) * np.exp(2j * math.pi * basis.frequency_hz * t)
-        return decompose_guided(basis, w @ np.asarray(self._e), w @ np.asarray(self._h))
+        return replace(
+            decompose_guided(basis, w @ np.asarray(self._e), w @ np.asarray(self._h)),
+            window=GuidedObservationWindow(self._steps[0], len(t), self.grid.dt),
+        )
 
 
 class GuidedPMLDrive:
