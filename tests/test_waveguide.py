@@ -143,3 +143,44 @@ def test_asymmetric_bound_modes_require_both_claddings(pol):
     short=solve_modes(np.r_[np.ones(100),np.full(50,2.25),np.full(2,1.33**2)],dy,f,pol)
     assert not short.guided
     assert short.unresolved
+
+
+@pytest.mark.parametrize("pol", ["TM_z", "TE_z"])
+def test_unresolved_individual_mode_identity(pol):
+    """Far-separated identical guides have an unresolved numerical splitting."""
+    wl = 1.55e-6
+    f = C0 / wl
+    dy = wl / 16
+    outer = np.ones(96)
+    core = np.full(6, 2.25)
+
+    close = np.r_[outer, core, np.ones(16), core, outer]
+    resolved = solve_modes(close, dy, f, pol)
+    assert len(resolved.guided) == 2
+    assert [m.parity for m in resolved.guided] == ["even", "odd"]
+    assert not resolved.unresolved
+
+    far = np.r_[outer, core, np.ones(128), core, outer]
+    clustered = solve_modes(far, dy, f, pol)
+    assert not clustered.guided
+    assert len(clustered.unresolved) == 2
+    assert all(m.qualification == "unresolved_identity" for m in clustered.unresolved)
+    # These are still physically plausible, decaying, unit-power candidates.
+    # Their pairwise eigenvalue separation is numerically unresolved.
+    a, b = transverse_operators(far, dy, f, pol)
+    sym = a / np.sqrt(b[:, None] * b[None, :])
+    q2 = []
+    residuals = []
+    for m in clustered.unresolved:
+        assert min(m.cladding_decay_lengths) >= 5
+        assert m.relative_residual < 1e-10
+        assert m.power_w_per_m == pytest.approx(1, abs=1e-12)
+        raw = m.fields["Ez"][1:-1] if pol == "TM_z" else m.fields["Hz"]
+        v = np.sqrt(b) * raw
+        v /= np.linalg.norm(v)
+        lam = (m.beta_rad_m * dy) ** 2
+        q2.append(lam)
+        residuals.append(np.linalg.norm(sym @ v - lam * v))
+    # Check uncertainty overlap, not a LAPACK-specific parity or tiny splitting.
+    rounding = 64 * np.finfo(float).eps * max(1, np.linalg.norm(sym, np.inf))
+    assert abs(q2[0] - q2[1]) <= sum(residuals) + 2 * rounding
