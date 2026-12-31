@@ -320,6 +320,64 @@ def straight_lab(config=LabConfig()):
     }
 
 
+def _coupler_phase_measurement(rows, dx, plane_count):
+    """Fit the relative phase on contiguous Yee planes, without a reference beta.
+
+    Qualified forward Yee modes have 0 < beta*dx < pi, so their relative
+    phase advance has magnitude < pi per cell. This is a spatial Nyquist
+    bound for this uniform two-forward-mode control, not an assumption about
+    the continuum splitting. Longer strides do not satisfy that bound.
+    """
+    x = np.array([row.distance_m for row in rows], dtype=float)
+    expected = dx * np.arange(plane_count)
+    result = {
+        "status": "unresolved",
+        "reason": None,
+        "sample_spacing_m": dx,
+        "sample_count": len(rows),
+        "spatial_nyquist_beta_rad_m": math.pi / dx,
+        "max_adjacent_phase_rad": None,
+        "phase_fit_rms_rad": None,
+        "fitted_split_rad_m": None,
+    }
+    if len(x) < 2 or len(x) != plane_count or not np.allclose(
+        x, expected, rtol=0, atol=dx * 1e-8
+    ):
+        result["reason"] = "missing contiguous Yee planes (spatial winding unresolved)"
+        return result
+    even = np.array([row.even for row in rows], dtype=complex)
+    odd = np.array([row.odd for row in rows], dtype=complex)
+    if (
+        not np.isfinite(even).all()
+        or not np.isfinite(odd).all()
+        or np.any(abs(even) == 0)
+        or np.any(abs(odd) == 0)
+    ):
+        result["reason"] = "invalid or zero supermode phasor"
+        return result
+    # Each observation contributes a relative phase; a constant modal gauge
+    # cancels in the successive increments. No reference beta selects a turn.
+    relative = np.angle(even) - np.angle(odd)
+    advances = np.angle(np.exp(1j * np.diff(relative)))
+    peak = float(max(abs(advances)))
+    result["max_adjacent_phase_rad"] = peak
+    if peak >= math.pi - 1e-8:
+        result["reason"] = "adjacent phase increment at spatial Nyquist limit"
+        return result
+    phase = np.r_[0.0, np.cumsum(advances)]
+    centred_x = x - x.mean()
+    centred_phase = phase - phase.mean()
+    delta = float(np.dot(centred_x, centred_phase) / np.dot(centred_x, centred_x))
+    rms = float(np.sqrt(np.mean((centred_phase - delta * centred_x) ** 2)))
+    result["phase_fit_rms_rad"] = rms
+    if not math.isfinite(delta) or not 0 < delta < math.pi / dx:
+        result["reason"] = "nonpositive or out-of-band measured even/odd splitting"
+        return result
+    result["status"] = "resolved"
+    result["fitted_split_rad_m"] = delta
+    return result
+
+
 def coupled_lab(config=LabConfig()):
     """Independent continuum and actual Yee uniform paired-guide power trace."""
     r = config.cells_per_wavelength
@@ -345,7 +403,9 @@ def coupled_lab(config=LabConfig()):
     if length / wl > 100:
         raise ValueError("example coupling length exceeds 100 wavelengths")
     a = r
-    planes = tuple(a + round(frac * length / dx) for frac in np.linspace(0, 2, 9))
+    # Probe every cell, rather than nine reference-selected phase positions;
+    # the continuum only fixes the size of the device and comparison curve.
+    planes = tuple(range(a, a + round(2 * length / dx) + 1))
     nx = planes[-1] + r
     g = Grid2D(nx, len(er), dx, dx, 1 / (f * round(2.8 * r)))
     solver = Yee2D(
@@ -354,14 +414,9 @@ def coupled_lab(config=LabConfig()):
     rows = ideal_coupler_scan(
         solver, er, frequency_hz=f, planes=planes, start=2, stop=nx - 2
     )
-    initial = rows[0]
-    final = rows[-1]
-    phase = np.angle((final.even / final.odd) / (initial.even / initial.odd))
-    delta = (
-        phase
-        + 2 * math.pi * round(((be - bo) * final.distance_m - phase) / (2 * math.pi))
-    ) / final.distance_m
-    measured = math.pi / delta
+    phase_measurement = _coupler_phase_measurement(rows, dx, len(planes))
+    delta = phase_measurement["fitted_split_rad_m"]
+    measured = None if delta is None else math.pi / delta
     output = []
     for row in rows:
         output.append(
@@ -376,9 +431,10 @@ def coupled_lab(config=LabConfig()):
                 "odd": _complex(row.odd),
             }
         )
-    length_error = abs(measured - length) / length
+    length_error = None if measured is None else abs(measured - length) / length
     curve_error = max(
-        abs(row["cross_fraction"] - row["continuum_cross_fraction"]) for row in output
+        (abs(row["cross_fraction"] - row["continuum_cross_fraction"]) for row in output),
+        default=None,
     )
     return {
         "frequency_hz": f,
@@ -390,6 +446,7 @@ def coupled_lab(config=LabConfig()):
         "continuum_beta_rad_m": [be, bo],
         "reference_length_m": length,
         "measured_length_m": measured,
+        "phase_measurement": phase_measurement,
         "relative_length_error": length_error,
         "cross_fraction_max_error": curve_error,
         "samples": output,
@@ -397,7 +454,12 @@ def coupled_lab(config=LabConfig()):
         "acceptance": {
             "length_relative_gate": 0.05,
             "curve_absolute_gate": 0.05,
-            "passed": bool(length_error <= 0.05 and curve_error <= 0.05),
+            "passed": bool(
+                length_error is not None
+                and curve_error is not None
+                and length_error <= 0.05
+                and curve_error <= 0.05
+            ),
         },
     }
 
