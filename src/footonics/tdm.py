@@ -270,6 +270,10 @@ def _slot_delay(run, reference, grid):
     )
     if continuum <= 0:
         raise ValueError("nonpositive independent reference delay")
+    input_energy = a["period_energy_j_m"]
+    output_energy = b["period_energy_j_m"]
+    if not all(math.isfinite(e) and e > 0 for e in (input_energy, output_energy)):
+        raise ValueError("positive finite isolated modal energies required")
     return {
         "continuum_centroid_s": continuum,
         "modal_centroid_s": measured,
@@ -293,7 +297,7 @@ def _slot_delay(run, reference, grid):
         ),
         "broadening_ratio": b["moments"]["rms_duration_s"]
         / a["moments"]["rms_duration_s"],
-        "energy_output_input_ratio": b["period_energy_j_m"] / a["period_energy_j_m"],
+        "energy_output_input_ratio": output_energy / input_energy,
     }
 
 
@@ -353,6 +357,87 @@ def _case(separation, runs, references, grid, source_coefficients, gate_delay):
         "isolated_delay": delay,
         "isolated_gate_energies_j_m": energy[:2],
         "combined_gate_energies_j_m": energy[2],
+    }
+
+
+def _acceptance(cases, measurements):
+    """Reduce measured cases to the published acceptance gates."""
+    sep, comp = cases["separated"], cases["compressed"]
+    # Independent field observations must cover a whole finite packet period.
+    # Fail rather than treating clipped/wrapped bursts as successful recovery.
+    all_ports = [p for run in measurements.values() for p in run]
+    coverage = max(p["moments"]["endpoint_energy_fraction"] for p in all_ports)
+    raw_coverage = max(p["raw_moments"]["endpoint_fraction"] for p in all_ports)
+    negative = max(p["raw_moments"]["negative_fraction"] for p in all_ports)
+    raw_balance = max(p["raw_vs_modal_relative_error"] for p in all_ports)
+    unwanted = max(
+        (p["other_guided_energy_j_m"] + p["backward_mode_energy_j_m"])
+        / p["period_energy_j_m"]
+        for p in all_ports
+    )
+    leakage = max(p["window_leakage_bound"] for p in all_ports)
+    launch_error = max(
+        float(np.max(c["launch_energy_relative_error"])) for c in cases.values()
+    )
+    recovery_error = float(np.max(abs(sep["output_slot_energy_ratio"] - 1)))
+    # Full-period isolated energy (not a combined coherent timing gate).
+    isolated_energy_error = max(
+        abs(d["energy_output_input_ratio"] - 1)
+        for c in cases.values()
+        for d in c["isolated_delay"]
+    )
+    delay_error = max(
+        max(
+            d["modal_relative_error"],
+            d["raw_relative_error"],
+            d["phase_relative_error"],
+        )
+        for c in cases.values()
+        for d in c["isolated_delay"]
+    )
+    phase_coverage = min(
+        min(
+            d["phase_launch_usable_power_fraction"],
+            d["phase_received_usable_power_fraction"],
+        )
+        for c in cases.values()
+        for d in c["isolated_delay"]
+    )
+    linear = max(c["output_complex_linearity_relative_error"] for c in cases.values())
+    sep_leak = float(np.max(sep["isolated_adjacent_leakage_db"]))
+    compressed_leak = float(np.max(comp["isolated_adjacent_leakage_db"]))
+    gates = {
+        "separated_energy_relative_error": recovery_error <= 0.02,
+        "isolated_energy_conservation": isolated_energy_error <= 0.02,
+        "separated_adjacent_leakage": sep_leak <= -20,
+        "independent_delay_relative_error": delay_error <= 0.02,
+        "guard_degradation": compressed_leak > -20 and compressed_leak > sep_leak,
+        "independent_source_energy": launch_error <= 0.02,
+        "complete_observation": coverage < 0.01
+        and raw_coverage < 0.01
+        and negative < 0.01,
+        "orthogonal_tone_window": leakage <= 1e-3,
+        "phase_fit_usable_band": phase_coverage >= 0.99,
+        "coherent_complex_superposition": linear <= 0.02,
+        "raw_flux_calibration": raw_balance <= 0.02 and unwanted <= 0.01,
+    }
+    return {
+        "gates": gates,
+        "passed": all(gates.values()),
+        "separated_energy_relative_error": recovery_error,
+        "max_isolated_energy_relative_error": isolated_energy_error,
+        "separated_max_leakage_db": sep_leak,
+        "compressed_max_leakage_db": compressed_leak,
+        "max_delay_relative_error": delay_error,
+        "min_phase_fit_usable_power_fraction": phase_coverage,
+        "max_launch_energy_relative_error": launch_error,
+        "max_endpoint_energy_fraction": coverage,
+        "max_raw_endpoint_fraction": raw_coverage,
+        "max_raw_negative_fraction": negative,
+        "max_window_leakage_bound": leakage,
+        "max_complex_superposition_error": linear,
+        "max_raw_vs_modal_collocated_energy_error": raw_balance,
+        "max_unwanted_guided_energy_fraction": unwanted,
     }
 
 
@@ -417,58 +502,6 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
         measurements[name + "_b"] = run_b
         measurements[name + "_combined"] = both
         independent[name + "_b"] = ref_b
-    sep, comp = cases["separated"], cases["compressed"]
-    # Independent field observations must cover a whole finite packet period.
-    # Fail rather than treating clipped/wrapped bursts as successful recovery.
-    all_ports = [p for run in measurements.values() for p in run]
-    coverage = max(p["moments"]["endpoint_energy_fraction"] for p in all_ports)
-    raw_coverage = max(p["raw_moments"]["endpoint_fraction"] for p in all_ports)
-    negative = max(p["raw_moments"]["negative_fraction"] for p in all_ports)
-    raw_balance = max(p["raw_vs_modal_relative_error"] for p in all_ports)
-    unwanted = max(
-        (p["other_guided_energy_j_m"] + p["backward_mode_energy_j_m"])
-        / p["period_energy_j_m"]
-        for p in all_ports
-    )
-    leakage = max(p["window_leakage_bound"] for p in all_ports)
-    launch_error = max(
-        float(np.max(c["launch_energy_relative_error"])) for c in cases.values()
-    )
-    recovery_error = float(np.max(abs(sep["output_slot_energy_ratio"] - 1)))
-    delay_error = max(
-        max(
-            d["modal_relative_error"],
-            d["raw_relative_error"],
-            d["phase_relative_error"],
-        )
-        for c in cases.values()
-        for d in c["isolated_delay"]
-    )
-    phase_coverage = min(
-        min(
-            d["phase_launch_usable_power_fraction"],
-            d["phase_received_usable_power_fraction"],
-        )
-        for c in cases.values()
-        for d in c["isolated_delay"]
-    )
-    linear = max(c["output_complex_linearity_relative_error"] for c in cases.values())
-    sep_leak = float(np.max(sep["isolated_adjacent_leakage_db"]))
-    compressed_leak = float(np.max(comp["isolated_adjacent_leakage_db"]))
-    gates = {
-        "separated_energy_relative_error": recovery_error <= 0.02,
-        "separated_adjacent_leakage": sep_leak <= -20,
-        "independent_delay_relative_error": delay_error <= 0.02,
-        "guard_degradation": compressed_leak > -20 and compressed_leak > sep_leak,
-        "independent_source_energy": launch_error <= 0.02,
-        "complete_observation": coverage < 0.01
-        and raw_coverage < 0.01
-        and negative < 0.01,
-        "orthogonal_tone_window": leakage <= 1e-3,
-        "phase_fit_usable_band": phase_coverage >= 0.99,
-        "coherent_complex_superposition": linear <= 0.02,
-        "raw_flux_calibration": raw_balance <= 0.02 and unwanted <= 0.01,
-    }
     report = {
         "schema": "footonics.tdm.v1",
         "provenance": _source_provenance(),
@@ -509,23 +542,7 @@ def run_tdm(config=TDMConfig(), *, raw_arrays=False):
         "cases": cases,
         "actual_runs": measurements,
         "continuum_runs": independent,
-        "acceptance": {
-            "gates": gates,
-            "passed": all(gates.values()),
-            "separated_energy_relative_error": recovery_error,
-            "separated_max_leakage_db": sep_leak,
-            "compressed_max_leakage_db": compressed_leak,
-            "max_delay_relative_error": delay_error,
-            "min_phase_fit_usable_power_fraction": phase_coverage,
-            "max_launch_energy_relative_error": launch_error,
-            "max_endpoint_energy_fraction": coverage,
-            "max_raw_endpoint_fraction": raw_coverage,
-            "max_raw_negative_fraction": negative,
-            "max_window_leakage_bound": leakage,
-            "max_complex_superposition_error": linear,
-            "max_raw_vs_modal_collocated_energy_error": raw_balance,
-            "max_unwanted_guided_energy_fraction": unwanted,
-        },
+        "acceptance": _acceptance(cases, measurements),
     }
 
     return report if raw_arrays else json_ready(report)
