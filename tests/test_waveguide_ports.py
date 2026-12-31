@@ -1,6 +1,7 @@
 """Directional modal overlap and actual Yee propagation known-answer controls."""
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -14,6 +15,8 @@ from footonics.waveguide_ports import (
     GuidedSource,
     GuidedMonitor,
     calibrated_modal_transfer,
+    GuidedObservationWindow,
+    CW_MAX_CONJUGATE_LEAKAGE,
 )
 
 WL = 1.55e-6
@@ -143,7 +146,9 @@ def test_actual_zero_start_delayed_packet(pol, multi):
         u, v = a.spectrum(at), b.spectrum(at)
         p = u.forward_power_w_m[idx]
         assert p > 1e-5
-        transfer = calibrated_modal_transfer(u, v, order, incident_floor_w_m=1e-5)
+        transfer = calibrated_modal_transfer(
+            u, v, order, incident_floor_w_m=1e-5, measurement="pulse"
+        )
         assert transfer.usable and transfer.power_ratio == pytest.approx(1, rel=0.01)
         for z in (u, v):
             desired = z.forward_power_w_m[idx]
@@ -207,9 +212,150 @@ def test_calibrated_ref_floor_and_phase():
     b = decompose_guided(
         basis, (0.5 + 0.25j) * m.electric, (0.5 + 0.25j) * c * m.magnetic
     )
-    r = calibrated_modal_transfer(a, b, 0, reference_band_peak_w_m=1.0)
+    with pytest.raises(ValueError, match="requires recorded observation windows"):
+        calibrated_modal_transfer(a, b, 0)
+    r = calibrated_modal_transfer(
+        a, b, 0, reference_band_peak_w_m=1.0, measurement="phasor"
+    )
     assert r.usable and r.amplitude == pytest.approx(0.5 + 0.25j)
     assert r.power_ratio == pytest.approx(0.3125)
+    assert r.measurement == "phasor" and r.cw_conjugate_leakage is None
     small = decompose_guided(basis, 1e-8 * m.electric, 1e-8 * c * m.magnetic)
-    r = calibrated_modal_transfer(small, b, 0, reference_band_peak_w_m=1.0)
+    r = calibrated_modal_transfer(
+        small, b, 0, reference_band_peak_w_m=1.0, measurement="phasor"
+    )
     assert not r.usable and np.isnan(r.power_ratio)
+
+
+@pytest.mark.parametrize("count", [144, 180, 306, 738, 1458])
+def test_actual_cw_window_qualification(count):
+    """The lossless Yee reproduction in #43, not a mocked phasor ratio."""
+    er = np.r_[np.ones(48), np.full(12, 2.25), np.ones(48)]
+    dx = WL / 24
+    g = Grid2D(64, len(er), dx, dx, 1 / (72 * F))
+    solver = Yee2D(g, "TM_z", guide_permittivity(g, "TM_z", er))
+    basis = discrete_guide_basis(g, "TM_z", er, F)
+    source = GuidedSource.harmonic(solver, er, order=0, frequency_hz=F, start=2, stop=60)
+    state = source.initial_state()
+    monitors = [GuidedMonitor(solver, basis, i) for i in (6, 13)]
+    for _ in range(count):
+        nxt = source.step(solver, state)
+        for monitor in monitors:
+            monitor.record(state, nxt)
+        state = nxt
+    ref, out = [m.spectrum() for m in monitors]
+    assert ref.window == out.window == GuidedObservationWindow(0, count, g.dt)
+    result = calibrated_modal_transfer(ref, out, 0)
+    omega_dt = 2 * math.pi * F * g.dt
+    independent_leakage = abs(np.mean(np.exp(2j * omega_dt * np.arange(count))))
+    assert result.cw_conjugate_leakage == pytest.approx(independent_leakage, abs=1e-14)
+    expected = np.exp(1j * basis.select(0).beta_rad_m * 7 * dx)
+    if count in (144, 180):
+        assert result.usable
+        assert result.amplitude == pytest.approx(expected, abs=1e-10)
+        assert result.power_ratio == pytest.approx(1, abs=1e-10)
+        assert result.cw_relative_power_error_bound < 1e-12
+    else:
+        # Raw coefficients have NOT been clipped or 'corrected'; the exact
+        # lossless CW signal is rejected when it cannot meet the image bound.
+        raw = abs(out.forward[0] / ref.forward[0]) ** 2
+        expected_raw = {306: 1.0597676968, 738: 1.0250082362, 1458: 1.0126962110}
+        assert raw == pytest.approx(expected_raw[count], abs=1e-9)
+        assert not result.usable and np.isnan(result.power_ratio)
+        assert np.isnan(result.amplitude)
+        assert result.cw_relative_power_error_bound is None
+        assert result.cw_conjugate_leakage > CW_MAX_CONJUGATE_LEAKAGE
+
+
+@pytest.mark.parametrize(
+    "cycles,remainder,usable", [(14, 1, False), (15, 1, True), (15, 0, True)]
+)
+def test_independent_real_tone_image_bound(cycles, remainder, usable):
+    """Direct analytic E/H signals, nonzero start and distinct plane phases."""
+    solver, er, _ = fixture("TE_z")
+    basis = discrete_guide_basis(solver.grid, "TE_z", er, F)
+    mode = basis.select(0)
+    dt = solver.grid.dt
+    # One sample/cycle-grid remainder: leakage is 1/N, either side of 1e-3.
+    samples_per_cycle = round(1 / (F * dt))
+    count = cycles * samples_per_cycle + remainder
+    n = np.arange(19, 19 + count)
+    ewt = np.exp(2j * math.pi * F * dt * n)
+    window = GuidedObservationWindow(19, count, dt)
+    c = math.cos(mode.beta_rad_m * solver.grid.dx / 2) * math.cos(math.pi * F * dt)
+    a, b = 0.8 * np.exp(0.35j), 0.3 * np.exp(-0.8j)
+
+    def received(z):
+        # Explicit time-domain real samples; independent DFT sum.
+        raw = 2 * np.mean(np.real(z * np.conj(ewt)) * ewt)
+        return replace(
+            decompose_guided(basis, raw * mode.electric, raw * c * mode.magnetic),
+            window=window,
+        )
+
+    ref, out = received(a), received(b)
+    result = calibrated_modal_transfer(ref, out, 0)
+    assert result.cw_conjugate_leakage == pytest.approx(
+        abs(np.mean(ewt**2)), abs=2e-14
+    )
+    assert bool(result.usable) == usable
+    if usable:
+        error = abs(result.power_ratio / abs(b / a) ** 2 - 1)
+        assert error <= result.cw_relative_power_error_bound + 1e-12
+        angle_error = abs(np.angle(result.amplitude / (b / a)))
+        assert angle_error <= 2 * math.asin(result.cw_conjugate_leakage) + 1e-12
+    else:
+        assert np.isnan(result.power_ratio)
+    # Pulse path retains the historical finite-window coefficient, not the
+    # pure-CW bound. These samples test the estimator, not pulse completion.
+    with pytest.raises(ValueError, match="requires externally supplied phasors"):
+        calibrated_modal_transfer(ref, out, 0, measurement="phasor")
+    pulse = calibrated_modal_transfer(ref, out, 0, measurement="pulse")
+    assert pulse.usable
+    assert pulse.amplitude == pytest.approx(out.forward[0] / ref.forward[0])
+    assert pulse.measurement == "pulse"
+    assert pulse.cw_conjugate_leakage is None
+    assert pulse.cw_relative_power_error_bound is None
+
+
+@pytest.mark.parametrize("measurement", ["cw", "pulse"])
+def test_modal_transfer_rejects_incompatible_windows(measurement):
+    solver, er, _ = fixture("TM_z")
+    basis = discrete_guide_basis(solver.grid, "TM_z", er, F)
+    source = GuidedSource.harmonic(
+        solver, er, order=0, frequency_hz=F, start=8, stop=solver.grid.nx - 8
+    )
+    always, delayed = [GuidedMonitor(solver, basis, x) for x in (32, 64)]
+    state = source.initial_state()
+    count = round(2 / (F * solver.grid.dt))
+    before = None
+    for i in range(count + 1):
+        nxt = source.step(solver, state)
+        if i < count:
+            always.record(state, nxt)
+        if i >= 1:
+            delayed.record(state, nxt)
+        if i == count - 1:
+            before = delayed.spectrum()
+        state = nxt
+    ref, shifted = always.spectrum(), delayed.spectrum()
+    for incompatible in (
+        shifted,
+        before,
+        replace(ref, window=replace(ref.window, sample_count=count - 1)),
+        replace(ref, window=replace(ref.window, dt_s=ref.window.dt_s / 2)),
+        replace(ref, window=None),
+    ):
+        with pytest.raises(ValueError, match="window mismatch"):
+            calibrated_modal_transfer(ref, incompatible, 0, measurement=measurement)
+
+
+def test_cw_leakage_near_dc_and_nyquist():
+    # At either alias the conjugate image is nearly indistinguishable from
+    # the desired tone, despite the long record. The gate must not admit it.
+    window = GuidedObservationWindow(0, 1009, 1.0)
+    for frequency in (1e-12, 0.5 - 1e-12):
+        assert window.conjugate_leakage(frequency) == pytest.approx(1, abs=1e-12)
+    for frequency in (0, 0.5):
+        with pytest.raises(ValueError, match="DC and Nyquist"):
+            window.conjugate_leakage(frequency)
