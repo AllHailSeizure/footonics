@@ -51,6 +51,9 @@ GRADED_DESIGN = (0.75, 1.25)
 DESIGN_INDICES = (1, 9)
 POWER_FLOOR_W_M = 1e-6
 PHASE_FLOOR_RATIO = 1e-4
+# Existing lossless device power-balance tolerance, applied to measured
+# useful incident bar-port power rather than nominal 1 W/m.
+CONSERVATION_TOLERANCE = 0.02
 F0 = C0 / WAVELENGTH_M
 
 
@@ -557,6 +560,58 @@ def _linearity(dual, singles, design_indices):
     }
 
 
+def _flux_accounting(windows, contours, raw_modes, active_indices):
+    """Lossless closed-contour check for each launched line and both windows.
+
+    The independently sampled signed outward Poynting flux must vanish in
+    steady state. Normalize it by measured forward bar-port line power (W/m),
+    not by nominal source power or net contour ingress; never infer absorption
+    from the residual. Inactive tones have no usable incident denominator.
+    """
+
+    def finite_or_none(value):
+        return float(value) if np.isfinite(value) else None
+
+    reports = []
+    for j in active_indices:
+        per_window = []
+        for k in range(len(windows)):
+            left, right, bottom, top = contours[k, j]
+            in_modes, out_modes = raw_modes[k, :, j]
+            p = abs(windows[k, 0, j, 0]) ** 2
+            with np.errstate(over="ignore", invalid="ignore"):
+                lateral = top - bottom
+                unassigned = (right - out_modes) - (left - in_modes)
+                balance = right - left + lateral
+            usable = np.isfinite(p) and p >= POWER_FLOOR_W_M
+            relative = finite_or_none(abs(balance) / p) if usable else None
+            per_window.append(
+                {
+                    "incident_power_w_m": finite_or_none(p),
+                    "lateral_raw_w_m": finite_or_none(lateral),
+                    "unassigned_x_raw_w_m": finite_or_none(unassigned),
+                    "raw_balance_signed_w_m": finite_or_none(balance),
+                    "raw_balance_error_w_m": finite_or_none(abs(balance)),
+                    "raw_balance_relative_to_incident": relative,
+                    "passed": bool(
+                        np.isfinite(contours[k, j]).all()
+                        and relative is not None
+                        and relative <= CONSERVATION_TOLERANCE
+                    ),
+                }
+            )
+        reports.append(
+            {
+                # Preserve the final-window diagnostic keys used by existing users.
+                **per_window[-1],
+                "frequency_index": int(j),
+                "windows": per_window,
+                "passed": all(row["passed"] for row in per_window),
+            }
+        )
+    return reports
+
+
 def run_wdm(
     cpw=16,
     *,
@@ -573,7 +628,9 @@ def run_wdm(
     at the fixed left plane, without phase deembedding. Output line powers
     are calibrated from measured input, not from the ideal design formula.
     This is one S column, not a full four-port scattering matrix.
-    With singles=False, sweep only; no superposition gate is claimed.
+    The independent lossless contour balance is gated for both measured
+    windows at all active lines. With singles=False, only the sweep is
+    performed and no complete (dual/single) qualification is claimed.
     """
     if any(
         isinstance(v, bool) or not isinstance(v, int) or v <= 0
@@ -605,24 +662,7 @@ def run_wdm(
     windows, contours, raw_modes, loc, aperture, leakage = acquire(phasors)
     s = _calibrate(windows)
     rows = _channel_report(s, f, design_indices)
-    fluxes = []
-    for j in range(len(rows)):
-        left, right, bottom, top = contours[-1, j]
-        in_modes, out_modes = raw_modes[-1, :, j]
-        p = abs(windows[-1, 0, j, 0]) ** 2
-        # Measured contour lateral radiation; unassigned signed x residual
-        # from independent contour and raw Yee guided projection. Neither
-        # is fabricated from 1-|S|^2 or silently classified as absorption.
-        fluxes.append(
-            {
-                "lateral_raw_w_m": float(top - bottom),
-                "unassigned_x_raw_w_m": float((right - out_modes) - (left - in_modes)),
-                "raw_balance_error_w_m": float(abs(right - left + top - bottom)),
-                "raw_balance_relative_to_incident": float(
-                    abs(right - left + top - bottom) / p
-                ),
-            }
-        )
+    fluxes = _flux_accounting(windows, contours, raw_modes, range(len(rows)))
     prior_s = windows[0] / windows[0, 0, :, 0][None, :, None]
     steady_error = float(np.max(abs(s - prior_s)))
     actual_incident_power = abs(windows[-1, 0, :, 0]) ** 2
@@ -690,6 +730,8 @@ def run_wdm(
         "calibrated_directions": s,
         "rows": rows,
         "flux_accounting": fluxes,
+        "conservation_tolerance_relative_to_incident": CONSERVATION_TOLERANCE,
+        "conservation_passed": all(row["passed"] for row in fluxes),
         "max_steady_complex_error": steady_error,
         "design_indices": design_indices,
         "sampled_passbands": {
@@ -707,15 +749,32 @@ def run_wdm(
     if singles:
         pair = np.zeros_like(phasors)
         pair[list(design_indices)] = phasors[list(design_indices)]
-        dual, *_ = acquire(pair)
+        dual, dual_contours, dual_modes, *_ = acquire(pair)
         solo = {}
+        solo_contours = {}
+        solo_modes = {}
         for i in design_indices:
             a = np.zeros_like(phasors)
             a[i] = phasors[i]
-            rows_single, *_ = acquire(a)
-            solo[i] = rows_single
+            solo[i], solo_contours[i], solo_modes[i], *_ = acquire(a)
         result["raw_single_windows"] = solo
         result["raw_dual_windows"] = dual
+        result["raw_dual_contour_windows"] = dual_contours
+        result["raw_dual_mode_flux_windows"] = dual_modes
+        result["raw_single_contour_windows"] = solo_contours
+        result["raw_single_mode_flux_windows"] = solo_modes
+        result["dual_flux_accounting"] = _flux_accounting(
+            dual, dual_contours, dual_modes, design_indices
+        )
+        result["single_flux_accounting"] = [
+            _flux_accounting(solo[i], solo_contours[i], solo_modes[i], (i,))[0]
+            for i in design_indices
+        ]
+        result["conservation_passed"] = bool(
+            result["conservation_passed"]
+            and all(row["passed"] for row in result["dual_flux_accounting"])
+            and all(row["passed"] for row in result["single_flux_accounting"])
+        )
         result["linearity"] = _linearity(dual, solo, design_indices)
         pair_reports = []
         single_reports = []
@@ -751,5 +810,6 @@ def run_wdm(
             result["routing_passed"]
             and result["steady_passed"]
             and result["linearity"]["passed"]
+            and result["conservation_passed"]
         )
     return result
