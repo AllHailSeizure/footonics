@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-from footonics.waveguide_lab import LabConfig, run_lab
+from footonics.waveguide_lab import LabConfig, coupled_lab, run_lab
 
 
 def _verify(report, pol):
@@ -37,10 +37,29 @@ def _verify(report, pol):
         assert mode["residual"] <= 1e-10
         for arr in mode["fields"].values():
             assert len(arr["real"]) == len(arr["imag"]) == st["grid"]["ny"]
-    assert report["coupled"]["relative_length_error"] <= 0.05
-    assert report["coupled"]["cross_fraction_max_error"] <= 0.05
+    _verify_coupled(report["coupled"])
     assert "not" in mon["absolute_modal_gauge"]
     assert st["field_units"]["modal_power"] == "W/m"
+
+
+def _verify_coupled(coupled):
+    samples = coupled["samples"]
+    x = np.array([row["distance_m"] for row in samples])
+    assert np.diff(x) == pytest.approx(coupled["grid"]["dx_m"])
+    def phasors(mode):
+        return np.array([complex(row[mode]["real"], row[mode]["imag"]) for row in samples])
+
+    phase = np.unwrap(np.angle(phasors("even") / phasors("odd")))
+    independent = np.pi / np.polyfit(x, phase, 1)[0]
+    assert coupled["phase_measurement"]["status"] == "resolved"
+    assert coupled["measured_length_m"] == pytest.approx(independent, rel=1e-12)
+    assert coupled["relative_length_error"] <= 0.05
+    assert coupled["cross_fraction_max_error"] <= 0.05
+    assert coupled["acceptance"]["passed"]
+
+
+def test_actual_default_coupler():
+    _verify_coupled(coupled_lab())
 
 
 def test_actual_power_centroid_vs_phase_slope():
@@ -79,3 +98,78 @@ def test_bad_lab_geometry_rejected():
         LabConfig(cells_per_wavelength=31)
     with pytest.raises(ValueError):
         LabConfig(core_width_wavelengths=0.871)
+
+
+def _manufactured_scan(solver, planes, splitting):
+    """Consistent unit-power phasors and bar/cross powers, not a Yee result."""
+    from footonics.waveguide_device import CouplerSample
+
+    rows = []
+    for i in planes:
+        x = (i - planes[0]) * solver.grid.dx
+        a, b = np.exp(1j * splitting * x) / np.sqrt(2), 1 / np.sqrt(2)
+        rows.append(
+            CouplerSample(x, abs(a + b) ** 2 / 2, abs(a - b) ** 2 / 2, 1.0, a, b)
+        )
+    return tuple(rows)
+
+
+def test_coupler_wrong_ninefold_winding_fails(monkeypatch):
+    from footonics.fdtd import C0
+    from footonics.reference.coupled import coupled_supermode_betas
+
+    cfg = LabConfig()
+    wl = cfg.wavelength_m
+    be, bo = coupled_supermode_betas(1.0, 1.5, 0.375 * wl, 0.125 * wl, C0/wl, "TM_z")
+    # Nine turns at the old nine positions aliased the expected single turn.
+    wrong_split = 9 * (be - bo)
+
+    def too_fast(solver, epsilon_r, *, planes, **kwargs):
+        return _manufactured_scan(solver, planes, wrong_split)
+
+    monkeypatch.setattr("footonics.waveguide_lab.ideal_coupler_scan", too_fast)
+    report = coupled_lab(cfg)
+    assert report["phase_measurement"]["status"] == "resolved"
+    assert report["phase_measurement"]["fitted_split_rad_m"] == pytest.approx(
+        wrong_split, rel=1e-12
+    )
+    assert report["measured_length_m"] == pytest.approx(np.pi / wrong_split, rel=1e-12)
+    assert report["relative_length_error"] == pytest.approx(8 / 9)
+    assert report["cross_fraction_max_error"] > 0.05
+    assert not report["acceptance"]["passed"]
+
+
+def test_coupler_sparse_capture_returns_unresolved(monkeypatch):
+    from footonics.fdtd import C0
+    from footonics.reference.coupled import coupled_supermode_betas
+
+    cfg = LabConfig()
+    wl = cfg.wavelength_m
+    be, bo = coupled_supermode_betas(1.0, 1.5, 0.375 * wl, 0.125 * wl, C0/wl, "TM_z")
+
+    def missing_planes(solver, epsilon_r, *, planes, **kwargs):
+        indices = np.rint(np.linspace(0, len(planes) - 1, 9)).astype(int)
+        sparse = tuple(planes[i] for i in indices)
+        return _manufactured_scan(solver, sparse, be - bo)
+
+    monkeypatch.setattr("footonics.waveguide_lab.ideal_coupler_scan", missing_planes)
+    report = coupled_lab(cfg)
+    assert report["phase_measurement"]["status"] == "unresolved"
+    assert report["measured_length_m"] is None
+    assert report["relative_length_error"] is None
+    assert not report["acceptance"]["passed"]
+    json.dumps(report, allow_nan=False)
+
+
+def test_coupler_nyquist_increment_is_unresolved(monkeypatch):
+
+    def at_nyquist(solver, epsilon_r, *, planes, **kwargs):
+        return _manufactured_scan(solver, planes, np.pi / solver.grid.dx)
+
+    monkeypatch.setattr("footonics.waveguide_lab.ideal_coupler_scan", at_nyquist)
+    report = coupled_lab()
+    assert report["phase_measurement"]["status"] == "unresolved"
+    assert "Nyquist" in report["phase_measurement"]["reason"]
+    assert report["measured_length_m"] is None
+    assert not report["acceptance"]["passed"]
+    json.dumps(report, allow_nan=False)
