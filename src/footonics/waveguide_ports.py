@@ -524,6 +524,8 @@ class GuidedSpectrum:
     unassigned_raw_signed_power_w_m: float
     # None means externally supplied phasors, not recorded time samples.
     window: GuidedObservationWindow | None = None
+    # Local x-plane in meters for monitor spectra; None for external phasors.
+    reference_x_m: float | None = None
 
 
 def decompose_guided(basis, electric, magnetic):
@@ -756,6 +758,7 @@ class GuidedMonitor:
         return replace(
             decompose_guided(basis, w @ np.asarray(self._e), w @ np.asarray(self._h)),
             window=GuidedObservationWindow(self._steps[0], len(t), self.grid.dt),
+            reference_x_m=self.x_index * self.grid.dx,
         )
 
 

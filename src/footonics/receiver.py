@@ -182,9 +182,10 @@ def receive_modal_band(
 
     Caller must supply spectra formed over the same contiguous rectangular Yee
     window, using those exact raw bases, at the stated local reference plane.
-    Recorded spectra must all carry matching window provenance, including the
-    caller's claimed start, count and timestep. Only wholly external phasors
-    (all windows absent) rely on caller-supplied window metadata.
+    Recorded spectra must all carry matching reference-plane and window
+    provenance, including the caller's claimed start, count and timestep.
+    Only wholly external phasors (all windows absent) may rely on caller-
+    supplied metadata. Any supplied plane must agree with the channel.
     Max row-sum leakage limits direct DFT; for nonorthogonal windows obtain a
     suitably calibrated estimate separately rather than silently interpreting it.
     """
@@ -204,6 +205,17 @@ def receive_modal_band(
         for w in windows
     ):
         raise ValueError("recorded observation window mismatch")
+    if any(
+        (s.window is not None and s.reference_x_m is None)
+        or (
+            s.reference_x_m is not None
+            and not math.isclose(
+                s.reference_x_m, channel.reference_x_m, rel_tol=1e-12, abs_tol=0
+            )
+        )
+        for s in spectra
+    ):
+        raise ValueError("recorded reference plane mismatch")
     leakage = grid.window_leakage(dt, window_steps)
     if not math.isfinite(max_window_leakage) or not 0 <= max_window_leakage <= 0.01:
         raise ValueError("invalid leakage gate")
