@@ -330,3 +330,71 @@ def test_recorded_band_rejects_inconsistent_observation_window(pol):
         bad = (replace(spectra[0], window=bad_window), *spectra[1:])
         with pytest.raises(ValueError, match="recorded observation window"):
             receive(bad)
+
+
+@pytest.mark.parametrize("pol", ["TM_z", "TE_z"])
+def test_recorded_band_rejects_mixed_or_mislabeled_reference_planes(pol):
+    solver, er, f = fixture(pol)
+    g = solver.grid
+    a = np.ones(len(f), complex)
+    src = GuidedSource(
+        solver, er, order=0, frequencies_hz=f, amplitudes=a, start=8, stop=g.nx - 8
+    )
+    state = src.initial_state()
+    x, y = 24, 48
+    near = GuidedMonitor(solver, src.bases[4], x)
+    far = GuidedMonitor(solver, src.bases[4], y)
+    count = 32 * 72
+    for _ in range(count):
+        after = src.step(solver, state)
+        near.record(state, after)
+        far.record(state, after)
+        state = after
+
+    channel = Channel("test", "out", pol, 0, x * g.dx)
+    other = replace(channel, reference_x_m=y * g.dx)
+    near_spectra = tuple(near.spectrum(b) for b in src.bases)
+    far_spectra = tuple(far.spectrum(b) for b in src.bases)
+    assert near_spectra[0].window == far_spectra[0].window
+
+    def receive(spec, ch=channel):
+        return receive_modal_band(
+            ch, src.bases, spec, window_start_s=0.0, window_steps=count
+        )
+
+    # Both actual planes are independently qualified against the known
+    # discrete wave propagation. Cross-plane comparison is still allowed.
+    beta = np.array([b.select(0).beta_rad_m for b in src.bases])
+    for ch, spectra, monitor, index in (
+        (channel, near_spectra, near, x),
+        (other, far_spectra, far, y),
+    ):
+        expected = a * np.exp(1j * beta * (index - src.start) * g.dx)
+        np.testing.assert_allclose(
+            receive(spectra, ch).amplitudes_sqrt_w_m, expected, atol=1e-8
+        )
+        np.testing.assert_allclose(
+            receive_monitor(ch, monitor, src.bases).amplitudes_sqrt_w_m, expected, atol=1e-8
+        )
+    transfer = calibrated_band_transfer(
+        receive(near_spectra), receive(far_spectra, other)
+    )
+    np.testing.assert_allclose(
+        transfer.amplitude, np.exp(1j * beta * (y - x) * g.dx), atol=1e-8
+    )
+    for bad in (
+        far_spectra,
+        near_spectra[:4] + far_spectra[4:],
+        (replace(near_spectra[0], reference_x_m=None), *near_spectra[1:]),
+    ):
+        with pytest.raises(ValueError, match="reference plane"):
+            receive(bad)
+
+    # External phasors explicitly rely on caller-provided provenance.
+    external = tuple(
+        replace(s, window=None, reference_x_m=None) for s in near_spectra
+    )
+    np.testing.assert_allclose(
+        receive(external).amplitudes_sqrt_w_m,
+        receive(near_spectra).amplitudes_sqrt_w_m,
+    )
