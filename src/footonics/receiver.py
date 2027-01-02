@@ -182,6 +182,9 @@ def receive_modal_band(
 
     Caller must supply spectra formed over the same contiguous rectangular Yee
     window, using those exact raw bases, at the stated local reference plane.
+    Recorded spectra must all carry matching window provenance, including the
+    caller's claimed start, count and timestep. Only wholly external phasors
+    (all windows absent) rely on caller-supplied window metadata.
     Max row-sum leakage limits direct DFT; for nonorthogonal windows obtain a
     suitably calibrated estimate separately rather than silently interpreting it.
     """
@@ -192,6 +195,15 @@ def receive_modal_band(
         raise ValueError("channel/basis polarization mismatch")
     grid = SpectralGrid(np.asarray([b.frequency_hz for b in bases]))
     dt = bases[0].grid.dt
+    windows = tuple(s.window for s in spectra)
+    if any(w is not None for w in windows) and any(
+        w is None
+        or w.dt_s != dt
+        or w.sample_count != window_steps
+        or float(w.start_step) * dt != window_start_s
+        for w in windows
+    ):
+        raise ValueError("recorded observation window mismatch")
     leakage = grid.window_leakage(dt, window_steps)
     if not math.isfinite(max_window_leakage) or not 0 <= max_window_leakage <= 0.01:
         raise ValueError("invalid leakage gate")
