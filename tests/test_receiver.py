@@ -270,3 +270,63 @@ def test_waveform_fits_only_usable_bins_but_reports_coverage():
     # A substantial actual amplitude distortion inside the usable band remains visible.
     m = compare_waveforms(grid, a, [0, 1, 2, 1, 0])
     assert m["normalized_distortion"] > 0.2
+
+
+@pytest.mark.parametrize("pol", ["TM_z", "TE_z"])
+def test_recorded_band_rejects_inconsistent_observation_window(pol):
+    solver, er, f = fixture(pol)
+    g = solver.grid
+    a = np.ones(len(f), complex)
+    src = GuidedSource(
+        solver, er, order=0, frequencies_hz=f, amplitudes=a, start=8, stop=g.nx - 8
+    )
+    state = src.initial_state()
+    x = 24
+    short = GuidedMonitor(solver, src.bases[4], x)
+    full = GuidedMonitor(solver, src.bases[4], x)
+    count = 32 * 72
+    start = 7
+    for k in range(start + count):
+        after = src.step(solver, state)
+        if k >= start:
+            full.record(state, after)
+            if k < start + 19:
+                short.record(state, after)
+        state = after
+    channel = Channel("test", "out", pol, 0, x * g.dx)
+    spectra = tuple(full.spectrum(b) for b in src.bases)
+    short_spectra = tuple(short.spectrum(b) for b in src.bases)
+    assert short_spectra[0].window.sample_count == 19
+    assert spectra[0].window.start_step == start
+    assert SpectralGrid(f).window_leakage(g.dt, 19) > 1
+    assert SpectralGrid(f).window_leakage(g.dt, count) < 1e-12
+    with pytest.raises(ValueError, match="leakage"):
+        receive_monitor(channel, short, src.bases)
+
+    def receive(spec, *, t=float(full.times_s[0]), steps=count):
+        return receive_modal_band(
+            channel, src.bases, spec, window_start_s=t, window_steps=steps
+        )
+
+    expected = a * np.exp(
+        1j * np.array([b.select(0).beta_rad_m for b in src.bases]) * (x - src.start) * g.dx
+    )
+    np.testing.assert_allclose(receive(spectra).amplitudes_sqrt_w_m, expected, atol=1e-8)
+    # Externally generated phasors still use an explicit caller-supplied window.
+    external = tuple(replace(s, window=None) for s in spectra)
+    np.testing.assert_allclose(receive(external).amplitudes_sqrt_w_m, expected, atol=1e-8)
+    with pytest.raises(ValueError, match="recorded observation window"):
+        receive(short_spectra)
+    with pytest.raises(ValueError, match="recorded observation window"):
+        receive(spectra, t=float(full.times_s[0] + g.dt))
+    with pytest.raises(ValueError, match="recorded observation window"):
+        receive(spectra, steps=2 * count)
+    for bad_window in (
+        None,
+        replace(spectra[0].window, start_step=start + 1),
+        replace(spectra[0].window, sample_count=count - 1),
+        replace(spectra[0].window, dt_s=2 * g.dt),
+    ):
+        bad = (replace(spectra[0], window=bad_window), *spectra[1:])
+        with pytest.raises(ValueError, match="recorded observation window"):
+            receive(bad)
